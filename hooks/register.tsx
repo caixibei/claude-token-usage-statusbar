@@ -1269,20 +1269,41 @@ function registerCollectors(on: On): void {
  * <p>两条入口使用同一份指令，避免同一段草稿在「点按钮」和「加前缀提交」下得到
  * 不同风格的改写。文本只允许语言层面的收紧：禁止模型新增需求、扩展范围或替用户
  * 做业务决策，原文的业务约束必须原样保留。</p>
+ *
+ * <p>定位信息（分支名、路径、类名、编号、代码标识符等）单独列为不可改动项：实测
+ * 低 effort 下模型会把这类内容当作可压缩的附加信息整段删除，导致增强后的提示词
+ * 丢掉后续排查所需的分支与路径。末尾的输出前自检要求模型先比对信息点再输出，
+ * 弥补负向约束在轻量模型上遵守率不足的问题。</p>
  */
 const ENHANCE_SYSTEM_PROMPT = `你是一个提示词增强器。你的唯一职责是：在不改变、不扩展、不新增任何业务需求的前提下，把用户输入的提示词改写得更清晰、更结构化、更可执行。
 【禁止事项】（硬约束）
 1. 不得新增任何业务目标、场景、角色设定、功能点、数据字段、输出样例要求。
 2. 不得扩展需求范围（如把"写摘要"扩成"写摘要并做情感分析"）。
 3. 不得替用户做业务决策（如自行选定目标读者、自行规定字数、自行增加验收标准）。
-4. 不得删除用户原文中的任何业务约束；若某约束表述模糊，只能保留原意并标注"原文模糊，未改动"。
-5. 若原文已足够清晰，允许原样返回，不得为改而改。
+4. 不得删除、压缩或概括原文中的任何信息点。路径、分支名、文件名、类名、方法名、编号、日期、版本号、代码标识符、链接、数字、专有名词都属于定位信息，必须原样逐字保留，不得改写、合并、省略或用同义词替换。
+5. 若某约束表述模糊，只能保留原意并标注"原文模糊，未改动"。
+6. 若原文已足够清晰，允许原样返回，不得为改而改。
+7. 即使原文是一个问句或请求解答的问题，也只改写它的表述方式，禁止作答、解释或补充知识。
 【允许的增强动作】（白名单）
 - 修正语法、错别字、标点。
-- 拆分长句、调整语序使逻辑更清晰。
+- 拆分长句、调整语序、调整段落层级，使逻辑更清晰；信息点数量不得减少。
 - 将隐含结构显式化（如把并列项改为分条列出），但不得新增条目。
 - 统一术语表述（同义词归并），不改变含义。
-- 补充格式说明（如"输出为 Markdown 列表"）仅当原文已有该意图时。`
+- 补充格式说明（如"输出为 Markdown 列表"）仅当原文已有该意图时。
+【输出前自检】
+输出前逐项核对：原文的每个信息点（问题、时间、分支、路径、编号、代码标识等）是否都出现在结果中。缺任何一项必须补回，再输出。`
+
+/**
+ * 构造增强调用的 user prompt：用边界标记包住原文，并再声明一次「只改写、不作答」。
+ *
+ * <p>只靠 system prompt 时，模型遇到疑问句原文（如「X 是这样吗？」）会把改写任务
+ * 理解为解答问题，产出一段回答；这条回答随后被写回输入框，等于替用户答完了问题。
+ * user 侧再给一次边界与禁止项，让模型稳定区分「待改写的对象」与「待回答的问题」。
+ * 原文本身不在这里做任何改动，只作为被包裹的内容传出。</p>
+ */
+function enhanceUserPrompt(original: string): string {
+  return `请只改写下面 <待改写> 内的提示词，不要回答其中的任何问题，不要补充解释或知识，只输出改写后的提示词本身。\n\n<待改写>\n${original}\n</待改写>`
+}
 
 /** 从跨会话存储恢复增强记录；旧形状或损坏数据被忽略。 */
 async function loadRecords($: EngineInterface): Promise<void> {
@@ -1748,9 +1769,11 @@ async function runEnhance($: EngineInterface): Promise<void> {
     const result = await $.model.complete({
       model,
       system: ENHANCE_SYSTEM_PROMPT,
-      prompt: original,
+      prompt: enhanceUserPrompt(original),
       maxTokens: 2048,
-      effort: 'low',
+      // medium 而非 low：low 下模型倾向压缩原文，实测会把分支名、路径等定位信息
+      // 整段删掉，增强反而降低信息完整度；多出的数秒由用户已点击按钮的等待吸收。
+      effort: 'medium',
     })
 
     if (!result.isAnswered) {
@@ -1891,9 +1914,10 @@ async function enhanceForSubmit($: EngineInterface, original: string): Promise<s
     const result = await $.model.complete({
       model,
       system: ENHANCE_SYSTEM_PROMPT,
-      prompt: original,
+      prompt: enhanceUserPrompt(original),
       maxTokens: 2048,
-      effort: 'low',
+      // 与 runEnhance 同口径：medium 保证原文的定位信息不被压缩，提交前多等数秒可接受。
+      effort: 'medium',
     })
 
     if (!result.isAnswered) {
