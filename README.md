@@ -1,6 +1,6 @@
 # 📊 usage-toolbar
 
-[![Version](https://img.shields.io/badge/version-0.2.74-2ea44f?style=flat-square)](.claude-plugin/plugin.json)
+[![Version](https://img.shields.io/badge/version-0.2.75-2ea44f?style=flat-square)](.claude-plugin/plugin.json)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Claude%20Desktop%20%7C%20Claude%20Code-6f42c1?style=flat-square)
 ![Type](https://img.shields.io/badge/type-Claude%20mod-ff8c00?style=flat-square)
@@ -25,7 +25,7 @@ Claude Desktop / Claude Code 的用量与提示词增强 mod：⚡ 实时生成�
 | 🚦 速度分级 | 所有 tps 读数统一按「速度 / 满格刻度」分 5 档着色：`<10%`、`10–25%`、`25–45%`、`45–70%`、`≥70%`，越接近满格颜色越冷；顶部另标绝对速度档位文本（`<40`、`40-70`…`≥2000`），区间左闭右开 |
 | 🗄️ 历史会话 | 本地 SQLite 按会话保存最近 100 轮、最近 500 个请求与累计；重启后自动回填当前会话，面板只展示当前会话 |
 | 📈 生成速度明细 | 宽面板按最近 N 个模型请求展示速度趋势、柱状图与块条（N 可配置，默认 20，仅主会话请求）；窄面板按轮次展示块条 |
-| ✨ 提示词增强 | 输入框上方「✦ 增强」、`/enhance`，或消息以 `++` / `增强：` 开头时提交前自动改写；用当前会话模型改写，记录带会话 id，只展示当前会话的记录 |
+| ✨ 提示词增强 | 输入框上方「✦」图标、`/enhance`，或消息以 `++` / `增强：` 开头时提交前自动改写；用当前会话模型改写，记录带会话 id，只展示当前会话的记录 |
 | 🧮 当前会话累计 | 输入/输出/缓存读取/缓存写入/缓存率、请求次数、轮数、平均耗时、平均延迟、平均速度、估算费用、模型明细（含每模型缓存率） |
 | 🤖 子代理用量 | 子代理独立统计，不计入会话累计；显示每个子代理的状态、模型、输入/输出、缓存率、请求数与速度；宿主未列出的代理循环（工作流子代理或引擎内部任务）按 `agentId` 聚合显示输入/输出、缓存率、请求、轮数与速度，并标注最近一次响应的模型 |
 
@@ -33,9 +33,9 @@ Claude Desktop / Claude Code 的用量与提示词增强 mod：⚡ 实时生成�
 
 ![usage-toolbar 界面总览：右侧用量面板的会话视图，输入框上方状态轮播与增强/用量入口，底部实时速率行](assets/overview.png)
 
-> 图中标注了三处入口：右侧「▦ 用量」面板的会话视图，输入框上方的状态轮播，以及底部状态行的实时速率与本轮/会话 token、上下文占比。
+> 图中标注了三处入口：右侧「▦」图标打开的面板会话视图，输入框上方的状态轮播，以及底部状态行的实时速率与本轮/会话 token、上下文占比。
 
-- 🖋️ **输入框上方**：左侧为状态轮播；右上方 `✦ 增强`（改写当前草稿）、`▦ 用量`（打开用量面板）
+- 🖋️ **输入框上方**：左侧为状态轮播；右上方 `✦` 图标（改写当前草稿）、`▦` 图标（打开/关闭用量面板，再次点击关闭）
 - 📉 **底部状态行**：生成中显示实时估算速度；结束后不显示速率，只保留本轮/会话 token 与上下文占比，例如 `本轮 327 · 会话 289.9万 · 上下文 12%`
 - ⌨️ **`/usagebar`**：打开用量面板（宿主已保留 `/usage`，因此命令名为 `usagebar`）
 - ✨ **`/enhance`**：增强当前输入框草稿
@@ -257,7 +257,7 @@ claude plugin install usage-toolbar --marketplace <owner>/<repo>
 ### ✅ 验证安装
 
 - 输入框上方出现彩色点阵球（生成中）或「✓ 本轮工作已完成」。
-- 输入框上方右侧出现 `✦ 增强`、`▦ 用量`。
+- 输入框上方右侧出现 `✦`、`▦` 两个图标按钮。
 - 执行 `/usagebar` 能打开用量面板。
 - `claude plugin validate F:\claude-usages-toolbar` 返回 `Validation passed`。
 

@@ -2141,16 +2141,24 @@ function registerUi(on: On): void {
         <Box flexDirection="row" gap={1}>
           <Button
             key="enhance"
-            label="✦ 增强"
+            label="✦"
+            plain
             onPress={() => {
               void runEnhance($)
             }}
           />
           <Button
             key="open-usage"
-            label="▦ 用量"
+            label="▦"
+            plain
             onPress={() => {
               void (async () => {
+                // 入口按钮做开关用：面板已打开时再次点击视为关闭，开与关都从同一处操作。
+                const isUp = (await $.ui.panes()).some(pane => pane.id === PANE_ID)
+                if (isUp) {
+                  await $.ui.close({ id: PANE_ID })
+                  return
+                }
                 // 从入口按钮打开时从头开始，不继承上一次遗留的危险确认。
                 await update($, resetConfirming, () => false)
                 await update($, clearConfirming, () => false)
@@ -2631,7 +2639,7 @@ function registerUi(on: On): void {
             </Box>
           )}
           {records.length === 0 && (
-            <Text dimColor size="caption">还没有增强记录。点击输入框上方的「✦ 增强」或执行 /enhance。</Text>
+            <Text dimColor size="caption">还没有增强记录。点击输入框上方的「✦」图标或执行 /enhance。</Text>
           )}
           {/* 记录卡片：首行放模型与消耗元信息，正文两行带 dim 标签；
               卡片之间与代理页一致，用 gap 留一行间隔。 */}
