@@ -130,9 +130,11 @@ const STATUS_FLUSH_MS = 500
 /**
  * 面板文本行的估算像素高度。
  *
- * <p>宿主只提供可用行数 {@code bodyRows}，没有行数到像素的换算 API；SVG 高度是 CSS
- * 像素，因此需要这个常量把行数预算翻译成图高。取 18 偏保守：估大会让内容溢出成
- * 滚动，估小只会在底部留一两行空白。</p>
+ * <p>宿主只提供可用行数 {@code bodyRows}，没有行数到像素的换算 API：宿主用自己的
+ * 字符行高把面板高度除成行数，插件只能用这个常量把行数还原成像素。宿主升级可能改变
+ * 字体、缩放或面板内边距，该常量因此会过期；它只作为“软预算”参与图表高度计算，
+ * 图的可读下限由 {@link CHART_MIN_PX} / {@link BARS_MIN_PX} 硬保证，宿主度量变化
+ * 最多让明细少显示几条，不会再把图压扁。</p>
  */
 const PANE_ROW_PX = 18
 /**
@@ -143,12 +145,28 @@ const SPEED_SAFETY_PX = 14
 /**
  * 速度视图明细行与说明文本行的实测行高（像素）。
  *
- * <p>桌面端 {@code caption} 字号的 Flex 行实际渲染约 14px：明细行内最矮元素是 12px
- * 的块条 SVG，行高由右侧数值 Text 撑到约 14px。此前按 {@code PANE_ROW_PX} 的 18px
- * 预算，30 条明细会高估约 120px，高估部分从图预算里扣走，图缩到保底后变成底部
- * 空白；按实测行高计，预算与渲染一致，图能吃掉全部剩余空间。</p>
+ * <p>明细行内最矮元素是 12px 的块条 SVG，行高由右侧数值 Text 撑开。当前宿主实测
+ * 行距约 15.4px（25 行逐行测量），此前按 14px 计会在 25 条明细上少算约 35px；取 16
+ * 向上取整。宿主升级后字号或缩放变化时该值会再次漂移，因此它只参与软预算，图的
+ * 可读性由固定下限保证。</p>
  */
-const DETAIL_ROW_PX = 14
+const DETAIL_ROW_PX = 16
+/**
+ * 速度趋势折线的最小可读高度（像素）。
+ *
+ * <p>折线图绘图区 = 高度 − 上边距 17 − 下边距 18；不低于 96px 时绘图区还有 61px，
+ * 三条网格线的 12px 刻度标签不会互相压住。低于该值时刻度会糊成一片，这正是 v0.2.74
+ * 去掉保底后出现的问题。</p>
+ */
+const CHART_MIN_PX = 96
+/**
+ * 逐请求柱状图的最小可读高度（像素）。
+ *
+ * <p>柱状图绘图区 = 高度 − 上边距 21 − 下边距 28；不低于 144px 时绘图区有 95px，
+ * 柱顶 11px 读数与左侧 12px 网格标签能分开。它与 {@link CHART_MIN_PX} 一起构成
+ * 两张图的“不可再压缩”下限：预算不足时先减少明细条数，不再压缩图。</p>
+ */
+const BARS_MIN_PX = 144
 /**
  * 速度视图内各图题与块条之间的间距合计（像素）：根容器 4 个、明细容器 1 个、
  * 柱状图 1 个 gap 加明细区 1 行上边距，共 7 个间距，实测每个约 14px；取 100
@@ -752,10 +770,15 @@ const DEFAULT_REQUEST_WINDOW = 20
 const DEFAULT_WIDE_MIN_COLUMNS = 64
 /**
  * 面板每列默认像素宽；可由 userConfig 的 panelColumnPx 覆盖。
- * 宿主只给字符列数，没有像素宽度 API；9.4 按桌面端实测约 9–10px/列取保守值，
- * 调大让图表铺满面板，调小则右侧留白。
+ * 宿主只给字符列数，没有像素宽度 API；9.4 按桌面端实测约 9–10px/列校准。
+ * 生成宽度大于面板时宿主会把 SVG 横向压扁（刻度变窄、柱变细），而不是出现横向滚动，
+ * 因此配置必须限制在物理合理范围内，见 {@link PANEL_COLUMN_PX_MIN} / {@link PANEL_COLUMN_PX_MAX}。
  */
 const DEFAULT_PANEL_COLUMN_PX = 9.4
+/** panelColumnPx 的有效下限（像素/列）：宿主字符单元在最小缩放下约 6px。 */
+const PANEL_COLUMN_PX_MIN = 6
+/** panelColumnPx 的有效上限（像素/列）：14px 已覆盖约 150% 缩放的字符单元，再大必然压扁。 */
+const PANEL_COLUMN_PX_MAX = 14
 /** 速度视图展示方式的全部取值；声明顺序与 userConfig 的 options 保持一致。 */
 const PANEL_VIEW_MODES = ['双视图切换', '仅窄面板', '仅宽面板'] as const
 type PanelViewMode = (typeof PANEL_VIEW_MODES)[number]
@@ -893,12 +916,16 @@ function applyRequestWindowConfig(options: PluginOptions): void {
 }
 
 /**
- * 按 userConfig 重建速度视图展示方式与宽视图起始列数。
+ * 按 userConfig 重建速度视图的展示方式、宽视图起始列数与列宽系数。
  *
- * <p>字段：panelViewMode（三态枚举，默认「双视图切换」）与 wideMinColumns（字符列数，
- * 默认 64）。枚举值不在已知选项内、列数缺失或非正数时回退默认值，并记录回退原因供
+ * <p>字段：panelViewMode（三态枚举，默认「双视图切换」）、wideMinColumns（字符列数，
+ * 默认 64）与 panelColumnPx（每列像素宽，默认 9.4，有效范围 6–14）。枚举值不在已知
+ * 选项内、列数缺失或非正数、列宽系数超出物理范围时回退默认值，并记录回退原因供
  * session.start 写调试日志；宿主已按类型校验，这里只检查业务约束。配置改动会重新
  * 加载模块并再次执行本函数。</p>
+ *
+ * <p>列宽系数必须限制上限：生成的 SVG 宽于面板时，宿主会把它横向压扁而不是出现
+ * 横向滚动，过大的系数会让刻度变窄、柱子变细，超过真实列宽的值没有可用的调节意义。</p>
  */
 function applyViewConfig(options: PluginOptions): void {
   const rawMode = options['panelViewMode']
@@ -915,8 +942,19 @@ function applyViewConfig(options: PluginOptions): void {
     Number.isFinite(columns) && columns > 0 ? Math.round(columns) : DEFAULT_WIDE_MIN_COLUMNS
   const rawColumnPx = options['panelColumnPx']
   const columnPx = typeof rawColumnPx === 'number' ? rawColumnPx : Number(rawColumnPx)
-  panelColumnPx =
-    Number.isFinite(columnPx) && columnPx > 0 ? columnPx : DEFAULT_PANEL_COLUMN_PX
+  if (
+    Number.isFinite(columnPx) &&
+    columnPx >= PANEL_COLUMN_PX_MIN &&
+    columnPx <= PANEL_COLUMN_PX_MAX
+  ) {
+    panelColumnPx = columnPx
+  } else {
+    // 超出物理范围会让生成的图表远宽于面板，宿主横向压扁后刻度与柱宽一起变形；
+    // 回退默认值并保留已有问题描述，由 session.start 统一写调试日志。
+    panelColumnPx = DEFAULT_PANEL_COLUMN_PX
+    const columnIssue = `面板列宽系数无效（${String(rawColumnPx)}），已回退默认 ${DEFAULT_PANEL_COLUMN_PX}`
+    viewConfigIssue = viewConfigIssue === null ? columnIssue : `${viewConfigIssue}；${columnIssue}`
+  }
 }
 
 /**
@@ -2330,7 +2368,8 @@ function registerUi(on: On): void {
       // 否则窗口设成 1–2 会永远停在轮级。
       const requestMinPoints = Math.min(REQUEST_MIN_POINTS, requestWindow)
       const useRequests = requestPoints.length >= requestMinPoints
-      // 回退轮次时宽面板与折线共用 20 轮窗口；窄面板展示最近 50 轮。
+      // 回退轮次时宽面板与折线共用 20 轮窗口；窄面板取最近 50 轮作为数据窗口，
+      // 实际展示条数再由下方的高度预算截断。
       const roundPoints: SpeedPoint[] = useRequests
         ? []
         : list.slice(-(wide ? 20 : 50)).map(round => ({
@@ -2374,60 +2413,83 @@ function registerUi(on: On): void {
         1080,
         Math.max(240, Math.floor(e.props.bodyColumns * panelColumnPx)),
       )
-      // 高度按面板可用行数分配：面板由用户拖拽，早期只按宽度算图高，拉高时多出的行
-      // 全留在底部，拉矮时又把块条挤进滚动区。预算顺序为固定文本 → 块条 → 两块图，
-      // 剩余像素按 4:6 分给折线与柱状图；取不到行数时退回按宽度的旧口径（0.37 + 0.56）。
+      // 高度按面板可用行数分配：面板由用户拖拽，且宿主升级会改变字符行高，换算出的
+      // 像素只作软预算。预算顺序为固定文本 → 明细 → 两块图；图有不可压缩的可读下限，
+      // 空间不足时先按剩余高度减少明细条数，避免再出现“图被压到刻度互压”的形态。
       const bodyRows = e.props.scroll?.bodyRows ?? 0
-      // 三处图题说明的实际文本：既用于渲染，也用于按面板列数折算折行行数。说明文字
-      // 随宽度折行（约 440px 宽时三处各折两行），渲染与预算必须用同一份拼接结果。
-      const trendDesc = `${useRequests ? '仅主会话请求，子代理不计入；' : ''}纵轴按满格 ${barFullScaleTps} t/s 比例，面积层表示相对高低，末端标注最新读数`
-      const barsDesc = `最近 ${points.length} ${granularity} · 柱高与颜色均按满格 ${barFullScaleTps} t/s 比例，柱顶为精确读数`
-      const listDesc = `最近 ${points.length} ${granularity}${useRequests ? '（仅主会话）' : ''} · 条长按满格 ${barFullScaleTps} t/s 比例，末格按比例部分填充`
-      // 固定文本行数 = 6 个固定行（标题、主数值、三处图题、指标行）+ 三处说明按面板
-      // 列数折行后的行数；不再按固定 9/10 行预留，宽度变化时行数自动跟随。
+      // 三处图题说明各压成一行：说明只保留口径（满格刻度、是否仅主会话），不再重复
+      // “构成/用途”长句；说明随面板宽度折行，渲染与预算共用同一份拼接结果。
+      const trendDesc = useRequests
+        ? `仅主会话请求；纵轴满格 ${barFullScaleTps} t/s`
+        : `纵轴满格 ${barFullScaleTps} t/s，末端标注最新读数`
+      const barsDesc = `柱高与颜色按满格 ${barFullScaleTps} t/s`
+      // 明细说明中的“显示最近 N 条（共 M 条）”只在截断时出现。预算按含该说明的最长
+      // 形态预留行数，避免“截断 → 说明变长 → 再截断”的循环依赖。
+      const listDescMax = `条长按满格 ${barFullScaleTps} t/s，末格按比例填充；显示最近 ${points.length} 条（共 ${points.length} 条）`
+      // 固定文本行数 = 6 个固定行（标题、主数值、三处图题、指标行）+ 三处说明折行行数。
       const fixedTextRows =
         6 +
         captionRows(trendDesc, e.props.bodyColumns) +
         captionRows(barsDesc, e.props.bodyColumns) +
-        captionRows(listDesc, e.props.bodyColumns)
-      // 明细每行的高度由两个子元素决定：SvgTag 只画 BAR_ROW_HEIGHT，行高由右侧数值
-      // Text 撑开。桌面端实测该行距约 14px（像素测量：30 行中距 14/15px），与
-      // PANE_ROW_PX 的 18px 不同；按 18px 预算会让 30 条明细高估约 120px，高估空间
-      // 从图预算里扣掉、图缩到保底后变成底部空白。明细与文本行预算均按实测行高计，
-      // 面板总空间仍按宿主行数 × PANE_ROW_PX 换算。
+        captionRows(listDescMax, e.props.bodyColumns)
+      // 明细每行的高度由块条 SVG 与右侧数值 Text 决定；按 DETAIL_ROW_PX 计，与文本行同口径。
       const barRowBudgetPx = Math.max(BAR_ROW_HEIGHT, DETAIL_ROW_PX)
-      const svgBudget =
-        bodyRows > 0
-          ? Math.max(
-              0,
-              bodyRows * PANE_ROW_PX -
-                fixedTextRows * DETAIL_ROW_PX -
-                SPEED_GAP_PX -
-                SPEED_SAFETY_PX -
-                points.length * barRowBudgetPx,
-            )
-          : Math.round(chartWidth * 0.93)
+      // 两张图的可读下限合计：只有两图都会绘制时才需要预留。终端没有 Svg、窄视图不画图，
+      // 两者都不占这份预算，明细因此能用满面板。
+      const showsCharts = wide && showChart && SvgTag !== null
+      const chartMinTotalPx = showsCharts ? CHART_MIN_PX + BARS_MIN_PX : 0
+      // 可用高度 = 宿主行数 × PANE_ROW_PX；取不到行数时无法判断可视高度，只能全量
+      // 展示并由面板滚动兜底。固定开销含说明/明细行、间距与安全余量。
+      const hasRowBudget = bodyRows > 0
+      const panelBudgetPx = hasRowBudget ? bodyRows * PANE_ROW_PX : 0
+      const fixedOverheadPx = fixedTextRows * DETAIL_ROW_PX + SPEED_GAP_PX + SPEED_SAFETY_PX
+      // 先扣掉图的下限，再把剩余高度分给明细：明细是唯一可安全截断、且能把截断结果
+      // 写进说明的量，让它承担空间不足，而不是让图承担。
+      const detailSpacePx = hasRowBudget
+        ? Math.max(0, panelBudgetPx - fixedOverheadPx - chartMinTotalPx)
+        : 0
+      const maxRows =
+        hasRowBudget && points.length > 0
+          ? Math.max(1, Math.min(points.length, Math.floor(detailSpacePx / barRowBudgetPx)))
+          : points.length
+      // 截断保留最新一段：速度视图看的是近期波动，越新的读数越重要；序号沿用全量
+      // 位置，与上方柱状图的序号一一对应，不因截断从 1 重新开始。
+      const shownPoints = points.slice(Math.max(0, points.length - maxRows))
+      const hiddenPoints = points.length - shownPoints.length
+      const listDesc =
+        hiddenPoints > 0
+          ? `条长按满格 ${barFullScaleTps} t/s，末格按比例填充；显示最近 ${shownPoints.length} 条（共 ${points.length} 条）`
+          : `条长按满格 ${barFullScaleTps} t/s，末格按比例填充；共 ${points.length} 条`
       // 满格基准固定取 userConfig（默认 300 t/s）：折线纵轴、柱高、块条长度与颜色
       // 全部按这个绝对基准表达，同一读数在三张图中占据同一比例，不同轮次、不同会话
       // 才能直接比较。峰值超过基准时柱与块条一律顶到满格、折线点钳在上沿，不再按
       // 峰值上浮，保证「满格」就是配置值本身，说明文字与图形始终同口径；代价是读数
       // 普遍远低于基准时分布分辨率下降，需要更细对比时调整配置值即可。
       const barFullScale = barFullScaleTps
-      // 两块图共用一份预算。不设保底：预算不足时图按剩余空间缩小，宁可图小也不让
-      // 内容溢出触发滚动条（要求任何明细条数下都不出现滚动条）；上限防止超高面板
-      // 把折线拉成陡壁、把柱子拉成细条。高度为 0 时对应图不绘制。
-      const svgTotal = Math.min(860, Math.max(0, svgBudget))
-      const chartHeight = Math.min(300, Math.max(0, Math.round(svgTotal * 0.4)))
+      // 两张图共用一份预算：保底下限之外的高度全部归图；上限防止超高面板把折线拉成
+      // 陡壁、把柱子拉成细条。宿主行高估算偏差可能让两图合计略高于真实空间，此时
+      // 最坏结果是面板轻微滚动，不会再压到刻度互压。
+      const chartSpacePx = showsCharts
+        ? hasRowBudget
+          ? panelBudgetPx - fixedOverheadPx - shownPoints.length * barRowBudgetPx
+          : Math.round(chartWidth * 0.93)
+        : 0
+      const svgTotal = showsCharts ? Math.min(860, Math.max(chartMinTotalPx, chartSpacePx)) : 0
+      const chartHeight = showsCharts
+        ? Math.min(300, Math.max(CHART_MIN_PX, Math.round(svgTotal * 0.4)))
+        : 0
       const chartSvg =
-        showChart && chartHeight > 0
+        showsCharts && chartHeight > 0
           ? speedChartSvg(trend, level.color ?? '#17C964', barFullScale, chartWidth, chartHeight)
           : ''
       // 宽面板柱状图：与折线图共用同一份高度预算，柱高与柱色同按配置满格刻度，
       // 与块条口径一致，保证同一读数在三处占据同一比例。
-      const barsHeight = Math.min(460, Math.max(0, Math.round(svgTotal * 0.6)))
+      const barsHeight = showsCharts
+        ? Math.min(460, Math.max(BARS_MIN_PX, Math.round(svgTotal * 0.6)))
+        : 0
       const barColors = points.map(p => speedColor(p.tps) ?? '#17C964')
       const barsSvg =
-        showChart && barsHeight > 0
+        showsCharts && barsHeight > 0
           ? speedBarsSvg(trend, barColors, barFullScale, chartWidth, barsHeight)
           : ''
       // 窄面板块条：序号 2 列 + 两个间距 + 数值列，其余列给条；按同样的列宽系数换算并
@@ -2497,9 +2559,13 @@ function registerUi(on: On): void {
               )}
               {SvgTag === null ? (
                 // 终端没有 Svg 元素：退回字符条，保证每个读数点都有可读的数值。
+                // 条数与 SVG 路径共用同一份截断结果；被截断时标题写成“显示数/总数”，
+                // 避免终端面板被挤进滚动区又看不到截断提示。
                 <Box flexDirection="column">
-                  <Text dimColor size="caption">最近 {points.length} {granularity}生成速度</Text>
-                  {points.map((point, index) => {
+                  <Text dimColor size="caption">最近 {shownPoints.length}{hiddenPoints > 0 ? `/${points.length}` : ''} {granularity}生成速度</Text>
+                  {shownPoints.map((point, offset) => {
+                    // 截断后首条的编号接着全量序号往下排，避免与上方图表的序号错位。
+                    const index = points.length - shownPoints.length + offset
                     const tps = point.tps
                     // 字符条按图表峰值比长度，颜色仍走 speedColor 的统一分档；
                     // 终端是降级路径，颜色一致性优先于长度与颜色的同源。
@@ -2519,14 +2585,17 @@ function registerUi(on: On): void {
               ) : (
                 // 分格块条：序号与速率交给宿主 Text 排版，SVG 只画格子；三段各占一列，
                 // 字体度量再大也不会压住数字。宽面板与上方图表同窗口（N 个请求或轮次），
-                // 窄面板展示 50 轮；标题与说明各占一行，满格基准写在说明里。数值省略 " t/s"。
+                // 窄面板按轮次；条数按剩余高度截断，只画最新一段，序号沿用全量位置，
+                // 说明里披露“显示最近 N 条（共 M 条）”。数值省略 " t/s"。
                 <Box flexDirection="column">
                   <Box flexDirection="column">
                     <Text size="caption" weight="bold">逐{granularity}明细</Text>
                     <Text dimColor size="caption">{listDesc}</Text>
                   </Box>
                   <Box flexDirection="column" marginTop={1}>
-                    {points.map((point, index) => {
+                    {shownPoints.map((point, offset) => {
+                      // 截断后首条的编号接着全量序号往下排，与上方柱状图的序号对齐。
+                      const index = points.length - shownPoints.length + offset
                       const tps = point.tps
                       // 块条与右侧读数共用统一分档色：条越长颜色越冷，一行之内不出现两套颜色。
                       const ratioColor = speedColor(tps)

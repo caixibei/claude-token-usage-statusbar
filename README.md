@@ -1,6 +1,6 @@
 # 📊 usage-toolbar
 
-[![Version](https://img.shields.io/badge/version-0.2.75-2ea44f?style=flat-square)](.claude-plugin/plugin.json)
+[![Version](https://img.shields.io/badge/version-0.2.76-2ea44f?style=flat-square)](.claude-plugin/plugin.json)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Claude%20Desktop%20%7C%20Claude%20Code-6f42c1?style=flat-square)
 ![Type](https://img.shields.io/badge/type-Claude%20mod-ff8c00?style=flat-square)
@@ -153,7 +153,7 @@ Claude Desktop / Claude Code 的用量与提示词增强 mod：⚡ 实时生成�
 |---|---|---|
 | `panelViewMode` | `双视图切换`（默认）/ `仅窄面板` / `仅宽面板` | 双视图模式在页签行最右侧显示宽/窄切换按钮（`↔`），初始按面板列数自动判断，手动切换后以选择为准；另两项强制单一布局且不显示按钮。终端与「仅宽面板」组合时仍走窄视图（终端没有 SVG） |
 | `wideMinColumns` | 默认 64 | 仅双视图模式生效：未手动切换时，面板可用列数达到该值显示宽视图，低于则窄视图 |
-| `panelColumnPx` | 默认 9.4 | 把面板字符列数换算成图表与块条像素宽度的系数。宿主只给字符列数、没有像素宽度 API：调大让图表铺满面板，调小则右侧留白，过大可能出现横向滚动 |
+| `panelColumnPx` | 默认 9.4（有效范围 6–14） | 把面板字符列数换算成图表与块条像素宽度的系数。宿主只给字符列数、没有像素宽度 API：按真实列宽填写让图表铺满面板，调小则右侧留白；超过真实列宽时宿主会把 SVG 横向压扁（刻度变窄、柱变细），不会出现横向滚动。超出 6–14 视为无效，回退默认 9.4 并写调试日志 |
 
 三项都可写入 `~/.claude/settings.json` 的 `pluginConfigs.usage-toolbar.options`，`/config` 中对应 `usage-toolbar.panelViewMode`、`usage-toolbar.wideMinColumns`、`usage-toolbar.panelColumnPx`；配置改动在插件重新加载后生效。
 
