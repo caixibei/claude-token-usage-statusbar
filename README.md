@@ -1,6 +1,6 @@
 # 📊 usage-toolbar
 
-[![Version](https://img.shields.io/badge/version-0.2.62-2ea44f?style=flat-square)](.claude-plugin/plugin.json)
+[![Version](https://img.shields.io/badge/version-0.2.73-2ea44f?style=flat-square)](.claude-plugin/plugin.json)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Claude%20Desktop%20%7C%20Claude%20Code-6f42c1?style=flat-square)
 ![Type](https://img.shields.io/badge/type-Claude%20mod-ff8c00?style=flat-square)
@@ -58,9 +58,10 @@ Claude Desktop / Claude Code 的用量与提示词增强 mod：⚡ 实时生成�
 - 三张图各自带标题与一行说明：速度趋势（折线）、逐请求柱状图、逐请求明细（块条），不用猜每张图看什么
 - 折线图展示逐个请求的速度趋势，峰值、最低、最新三项读数标在下方，一眼看出波动
 - 宽面板按最近 N 个模型请求展示三张图（N 由「宽面板请求窗口」配置，默认 20），只统计主会话请求，子代理请求不计入
+- 宽窄视图可切换：「速度视图展示方式」保持「双视图切换」时，页签行最右侧有宽/窄切换按钮（`↔`），初始按「宽视图起始列数」自动判断，手动切换后以选择为准；也可强制「仅窄面板」或「仅宽面板」
 - 窄面板没有图表空间，仍按轮次展示最近 50 轮的块条；重启或 rewind 后先从 SQLite 回填请求读数，不足 3 条时回退轮次口径，标题标注「（请求积累中 N/3）」，攒够 3 条再切回请求级
-- 柱状图与块条按「速度 / 满格刻度」分 5 档着色：条长和颜色表达同一个达成度，越接近满格颜色越冷
-- 块条整格实心、末格按比例部分填充，相近读数也能看出差别；柱状图标题标出满格刻度
+- 折线纵轴、柱高、块条长度与颜色统一按「速度 / 满格刻度」表达：同一读数在三张图中占据同一比例，越接近满格颜色越冷；峰值超过满格时柱与块条顶到满格、折线点钳在上沿
+- 块条整格实心、末格按比例部分填充，相近读数也能看出差别；每张图的说明行都标出满格刻度
 - 桌面端用 SVG 绘制，终端回退字符柱状图；速度是字符估算值，真实值在每步或每轮结束时回填
 
 #### ✨ 增强：改写记录逐条可查
@@ -144,7 +145,17 @@ Claude Desktop / Claude Code 的用量与提示词增强 mod：⚡ 实时生成�
 | `45–70%` | 蓝 `#3B82F6` | 135–210 |
 | `≥70%` | 紫 `#A855F7` | ≥210 |
 
-满格刻度通过 `userConfig` 的 `barFullScaleTps` 配置（默认 300），`/config` 中对应 `usage-toolbar.barFullScaleTps`，也可写入 `~/.claude/settings.json` 的 `pluginConfigs.usage-toolbar.options`。块条长度与颜色共用这个基准；峰值超过基准时，条长一律点亮全部格子，不再上浮基准。配置改动在插件重新加载后生效。
+满格刻度通过 `userConfig` 的 `barFullScaleTps` 配置（默认 300），`/config` 中对应 `usage-toolbar.barFullScaleTps`，也可写入 `~/.claude/settings.json` 的 `pluginConfigs.usage-toolbar.options`。折线纵轴、柱高、块条长度与颜色共用这个基准；峰值超过基准时柱与块条一律顶到满格、折线点钳在上沿，纵轴不再上浮。配置改动在插件重新加载后生效。
+
+### 🪟 视图展示配置
+
+| 配置项 | 取值 | 说明 |
+|---|---|---|
+| `panelViewMode` | `双视图切换`（默认）/ `仅窄面板` / `仅宽面板` | 双视图模式在页签行最右侧显示宽/窄切换按钮（`↔`），初始按面板列数自动判断，手动切换后以选择为准；另两项强制单一布局且不显示按钮。终端与「仅宽面板」组合时仍走窄视图（终端没有 SVG） |
+| `wideMinColumns` | 默认 64 | 仅双视图模式生效：未手动切换时，面板可用列数达到该值显示宽视图，低于则窄视图 |
+| `panelColumnPx` | 默认 9.4 | 把面板字符列数换算成图表与块条像素宽度的系数。宿主只给字符列数、没有像素宽度 API：调大让图表铺满面板，调小则右侧留白，过大可能出现横向滚动 |
+
+三项都可写入 `~/.claude/settings.json` 的 `pluginConfigs.usage-toolbar.options`，`/config` 中对应 `usage-toolbar.panelViewMode`、`usage-toolbar.wideMinColumns`、`usage-toolbar.panelColumnPx`；配置改动在插件重新加载后生效。
 
 ### 🔒 重置开关
 

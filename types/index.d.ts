@@ -200,6 +200,8 @@ declare module 'claude-code' {
       totals: Shaped<SessionTotals>
       agentTotals: Shaped<Record<string, AgentTotals>>
       view: Shaped<UsageView>
+      /** 速度视图手动切换的覆盖值；null 表示按面板宽度自动判断。 */
+      viewOverride: Shaped<'wide' | 'narrow' | null>
       resetConfirming: Shaped<boolean>
       clearConfirming: Shaped<boolean>
       enhanceRecords: Shaped<EnhanceRecord[]>

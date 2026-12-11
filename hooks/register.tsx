@@ -63,6 +63,17 @@ const view = atom(
   { shape: 'view-1' },
 )
 /**
+ * 速度视图的手动切换覆盖值：'wide' 或 'narrow'；null 表示按面板宽度自动判断。
+ *
+ * <p>只在「双视图切换」模式下由标题行按钮写入；写入后同一会话内以手动选择为准，
+ * 面板拉宽或拉窄不再自动切换。存于会话状态，热重载后保留，重置统计不清除该偏好。</p>
+ */
+const viewOverride = atom(
+  { plugin: 'usage-toolbar', key: 'viewOverride' } as const,
+  null as 'wide' | 'narrow' | null,
+  { shape: 'view-override-1' },
+)
+/**
  * 重置的两步确认是否停在第二步。
  *
  * <p>确认放在面板内部而不是 {@code $.ui.ask}：后者本质是一次工具调用，会被宿主画进
@@ -124,10 +135,28 @@ const STATUS_FLUSH_MS = 500
  * 滚动，估小只会在底部留一两行空白。</p>
  */
 const PANE_ROW_PX = 18
-/** 速度视图里除图表与块条之外的固定文本行数：标题、主数值、两组图题与说明、指标行。 */
-const SPEED_FIXED_TEXT_ROWS = 9
-/** 速度视图内各图题与块条之间的间距合计（像素），按现有 gap 步长估算并入预算。 */
-const SPEED_GAP_PX = 96
+/**
+ * 速度视图里除图表与块条之外的固定文本行数：标题、主数值、趋势图题与说明、指标行、
+ * 柱状图题与说明、明细图题与说明。趋势说明在约 500px 宽的面板下会折成两行，实测
+ * 共 10 行；按 9 行预算会让图多吃折行占用的空间，20 条明细时溢出触发滚动条，
+ * 因此保留折行余量。
+ */
+const SPEED_FIXED_TEXT_ROWS = 10
+/**
+ * 速度视图明细行与说明文本行的实测行高（像素）。
+ *
+ * <p>桌面端 {@code caption} 字号的 Flex 行实际渲染约 14px：明细行内最矮元素是 12px
+ * 的块条 SVG，行高由右侧数值 Text 撑到约 14px。此前按 {@code PANE_ROW_PX} 的 18px
+ * 预算，30 条明细会高估约 120px，高估部分从图预算里扣走，图缩到保底后变成底部
+ * 空白；按实测行高计，预算与渲染一致，图能吃掉全部剩余空间。</p>
+ */
+const DETAIL_ROW_PX = 14
+/**
+ * 速度视图内各图题与块条之间的间距合计（像素）：根容器 4 个、明细容器 1 个、
+ * 柱状图 1 个 gap 加明细区 1 行上边距，共 7 个间距，实测每个约 14px；取 100
+ * 留 2px 余量，避免 1–2px 溢出触发滚动条。
+ */
+const SPEED_GAP_PX = 100
 /** 块条每行的绘制高度；比早期 10px 略松，行距由它自身撑开，不需要额外的行间 gap。 */
 const BAR_ROW_HEIGHT = 12
 
@@ -459,22 +488,33 @@ const SVG_LABEL_COLOR = '#5F6775'
  * <p>数据来源：速度视图最近若干轮的输出速度（时间顺序）；结果作为 {@code Svg}
  * 的 source 内联绘制。点数少于 2 时返回空串，由调用方降级为字符 sparkline。</p>
  *
+ * <p>纵轴上限取调用方传入的满格刻度，不随本组峰值上浮：同一读数在折线、柱状图
+ * 与明细块条中占据同一比例，跨轮次、跨会话可比。峰值超过满格时数据点钳在绘图区
+ * 上沿，末端读数仍显示精确值。</p>
+ *
  * <p>宽度由调用方按面板可用列数传入，viewBox 与像素尺寸保持 1:1：面板变宽时
  * 只增加横向绘图空间，刻度与数值字号不变，不会被整体放粗。</p>
  */
-function speedChartSvg(points: readonly number[], color: string, width = 560, height = 110): string {
+function speedChartSvg(
+  points: readonly number[],
+  color: string,
+  fullScale: number,
+  width = 560,
+  height = 110,
+): string {
   if (points.length < 2) return ''
   const left = 36
   const right = 14
-  const top = 14
+  // 上边距留给超格时贴顶的末端读数标签（13px 字高），下边距容纳底部刻度基线偏移。
+  const top = 17
   const bottom = 18
   const innerW = width - left - right
   const innerH = height - top - bottom
-  // 纵轴取整到 10 的倍数并留 15% 余量，避免峰值点贴顶。
-  const max = Math.max(10, Math.ceil((Math.max(...points) * 1.15) / 10) * 10)
+  // 纵轴固定为配置的满格刻度，与柱状图、块条同口径；超格点钳在绘图区上沿。
+  const max = Math.max(1, fullScale)
   const stepX = innerW / (points.length - 1)
   const xOf = (index: number) => left + index * stepX
-  const yOf = (value: number) => top + innerH - (Math.max(0, value) / max) * innerH
+  const yOf = (value: number) => top + innerH - Math.min(1, Math.max(0, value) / max) * innerH
   const coords = points.map((value, index) => `${xOf(index).toFixed(1)},${yOf(value).toFixed(1)}`)
   const baseline = (top + innerH).toFixed(1)
   const lastX = xOf(points.length - 1)
@@ -484,7 +524,7 @@ function speedChartSvg(points: readonly number[], color: string, width = 560, he
     .map(ratio => {
       const gy = top + innerH - ratio * innerH
       const label = Math.round(max * ratio)
-      return `<line x1="${left}" y1="${gy.toFixed(1)}" x2="${width - right}" y2="${gy.toFixed(1)}" stroke="rgba(127,127,127,0.22)" stroke-width="1" stroke-dasharray="3 4"/><text x="${left - 6}" y="${(gy + 3).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="9" fill="${SVG_LABEL_COLOR}">${label}</text>`
+      return `<line x1="${left}" y1="${gy.toFixed(1)}" x2="${width - right}" y2="${gy.toFixed(1)}" stroke="rgba(127,127,127,0.22)" stroke-width="1" stroke-dasharray="3 4"/><text x="${left - 6}" y="${(gy + 5).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="12" fill="${SVG_LABEL_COLOR}">${label}</text>`
     })
     .join('')
   const areaPath = `M${left},${baseline} ${coords.map(coord => `L${coord}`).join(' ')} L${lastX.toFixed(1)},${baseline} Z`
@@ -493,7 +533,7 @@ function speedChartSvg(points: readonly number[], color: string, width = 560, he
     .join('')
   const labelX = Math.min(width - right, lastX + 8)
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">${grid}<path d="${areaPath}" fill="${hexToRgba(color, 0.16)}"/><polyline points="${coords.join(' ')}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>${dots}<circle cx="${lastX.toFixed(1)}" cy="${lastY.toFixed(1)}" r="4" fill="${color}" stroke="${hexToRgba(color, 0.3)}" stroke-width="5"/><text x="${labelX.toFixed(1)}" y="${(lastY - 8).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="10" fill="${color}">${lastValue.toFixed(1)}</text></svg>`
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">${grid}<path d="${areaPath}" fill="${hexToRgba(color, 0.16)}"/><polyline points="${coords.join(' ')}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>${dots}<circle cx="${lastX.toFixed(1)}" cy="${lastY.toFixed(1)}" r="4" fill="${color}" stroke="${hexToRgba(color, 0.3)}" stroke-width="5"/><text x="${labelX.toFixed(1)}" y="${(lastY - 10).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="13" fill="${color}">${lastValue.toFixed(1)}</text></svg>`
 }
 
 /**
@@ -504,17 +544,27 @@ function speedChartSvg(points: readonly number[], color: string, width = 560, he
  * 读数；轮次少、步距够宽时步距为 1，退化为逐根标注。宽度由调用方按面板可用列数传入，
  * 字号不随宽度放大。柱色由调用方按该轮档位传入，和折线图、指标卡保持同一套颜色语义。
  * 无数据时返回空串，由调用方退回字符条形图。</p>
+ *
+ * <p>纵轴上限取调用方传入的满格刻度，不随本组峰值上浮，与折线图、明细块条同口径；
+ * 超过满格的柱顶到绘图区上沿，柱顶读数仍是精确值。</p>
  */
-function speedBarsSvg(values: readonly number[], colors: readonly string[], width = 560, height = 160): string {
+function speedBarsSvg(
+  values: readonly number[],
+  colors: readonly string[],
+  fullScale: number,
+  width = 560,
+  height = 160,
+): string {
   if (values.length === 0) return ''
   const left = 36
   const right = 12
-  const top = 18
-  const bottom = 24
+  // 上边距容纳柱顶 11px 读数，下边距容纳底部 12px 序号。
+  const top = 21
+  const bottom = 28
   const innerW = width - left - right
   const innerH = height - top - bottom
-  // 纵轴留 20% 余量，柱顶数值不会被裁掉。
-  const max = Math.max(10, Math.ceil((Math.max(...values) * 1.2) / 10) * 10)
+  // 纵轴固定为配置的满格刻度，与折线图、块条同口径；超格柱钳在绘图区上沿。
+  const max = Math.max(1, fullScale)
   const slot = innerW / values.length
   const barW = Math.max(6, Math.min(56, slot * 0.66))
   const baseline = top + innerH
@@ -522,32 +572,33 @@ function speedBarsSvg(values: readonly number[], colors: readonly string[], widt
     .map(ratio => {
       const gy = baseline - ratio * innerH
       const label = Math.round(max * ratio)
-      return `<line x1="${left}" y1="${gy.toFixed(1)}" x2="${width - right}" y2="${gy.toFixed(1)}" stroke="rgba(127,127,127,0.22)" stroke-width="1" stroke-dasharray="3 4"/><text x="${left - 6}" y="${(gy + 3).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="9" fill="${SVG_LABEL_COLOR}">${label}</text>`
+      return `<line x1="${left}" y1="${gy.toFixed(1)}" x2="${width - right}" y2="${gy.toFixed(1)}" stroke="rgba(127,127,127,0.22)" stroke-width="1" stroke-dasharray="3 4"/><text x="${left - 6}" y="${(gy + 5).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="12" fill="${SVG_LABEL_COLOR}">${label}</text>`
     })
     .join('')
   // 柱顶数值与底部序号按步距稀疏标注：50 轮时 slot 只有 10–20px，逐根标会互相压住。
   // 从最右一根向前每隔 stride 根标一次，保证最新轮次一定有读数；轮次少时 stride 为 1，
   // 与逐根标注完全等价。
-  // 柱顶读数实际最长宽度（9px 等宽约 5.4px/字符）决定步距：18 根柱、读数 4 字符时
-  // 仍逐根标注，出现 3 位数读数才隔根。
-  const labelWidth = Math.max(...values.map(value => value.toFixed(1).length)) * 5.4 + 2
+  // 柱顶读数实际最长宽度（11px 等宽约 6.6px/字符）决定步距：柱距不足以并排放下
+  // 相邻读数时按 stride 隔根标注，保证最新一根一定有读数。
+  const labelWidth = Math.max(...values.map(value => value.toFixed(1).length)) * 6.6 + 2
   const valueStride = Math.max(1, Math.ceil(labelWidth / slot))
-  const indexStride = Math.max(1, Math.ceil(16 / slot))
+  // 底部序号按两位数字的实际宽度（约 14px）加间距取 22px，字号放大后仍不互相压住。
+  const indexStride = Math.max(1, Math.ceil(22 / slot))
   const bars = values
     .map((value, index) => {
       const x = left + index * slot + (slot - barW) / 2
-      const barHeight = Math.max(1, (Math.max(0, value) / max) * innerH)
+      const barHeight = Math.max(1, Math.min(innerH, (Math.max(0, value) / max) * innerH))
       const y = baseline - barHeight
-      const labelY = Math.max(top + 9, y - 4)
+      const labelY = Math.max(top + 10, y - 5)
       const centerX = x + barW / 2
       const fromEnd = values.length - 1 - index
       const valueText =
         fromEnd % valueStride === 0
-          ? `<text x="${centerX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" font-family="monospace" font-size="9" fill="${SVG_LABEL_COLOR}">${value.toFixed(1)}</text>`
+          ? `<text x="${centerX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" font-family="monospace" font-size="11" fill="${SVG_LABEL_COLOR}">${value.toFixed(1)}</text>`
           : ''
       const indexText =
         fromEnd % indexStride === 0
-          ? `<text x="${centerX.toFixed(1)}" y="${(height - 6).toFixed(1)}" text-anchor="middle" font-family="monospace" font-size="9" fill="${SVG_LABEL_COLOR}">${index + 1}</text>`
+          ? `<text x="${centerX.toFixed(1)}" y="${(height - 8).toFixed(1)}" text-anchor="middle" font-family="monospace" font-size="12" fill="${SVG_LABEL_COLOR}">${index + 1}</text>`
           : ''
       return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${barHeight.toFixed(1)}" rx="2" fill="${colors[index] ?? '#17C964'}"/>${valueText}${indexText}`
     })
@@ -673,6 +724,19 @@ const DEFAULT_LATENCY_BOUNDS_SEC: TierBounds = [2, 4, 8]
 const DEFAULT_BAR_FULL_SCALE_TPS = 300
 /** 宽面板请求窗口的默认个数；可由 userConfig 的 recentRequestWindow 覆盖。 */
 const DEFAULT_REQUEST_WINDOW = 20
+/** 宽视图默认起始列数（字符列）；可由 userConfig 的 wideMinColumns 覆盖。 */
+const DEFAULT_WIDE_MIN_COLUMNS = 64
+/**
+ * 面板每列默认像素宽；可由 userConfig 的 panelColumnPx 覆盖。
+ * 宿主只给字符列数，没有像素宽度 API；9.4 按桌面端实测约 9–10px/列取保守值，
+ * 调大让图表铺满面板，调小则右侧留白。
+ */
+const DEFAULT_PANEL_COLUMN_PX = 9.4
+/** 速度视图展示方式的全部取值；声明顺序与 userConfig 的 options 保持一致。 */
+const PANEL_VIEW_MODES = ['双视图切换', '仅窄面板', '仅宽面板'] as const
+type PanelViewMode = (typeof PANEL_VIEW_MODES)[number]
+/** 默认展示方式：双视图切换，按面板列数自动判断并允许手动切换。 */
+const DEFAULT_PANEL_VIEW_MODE: PanelViewMode = '双视图切换'
 /**
  * 请求级展示的最少条数：少于该值时宽面板继续用轮次口径，并在标题标注积累进度。
  * 1–2 根柱子看不出分布，也容易与轮级读数混淆；窗口配置更小时按窗口值取，避免切不过去。
@@ -701,6 +765,14 @@ let speedConfigIssue: string | null = null
 let requestWindow = DEFAULT_REQUEST_WINDOW
 /** 请求窗口配置无效时的回退原因，由 session.start 写调试日志。 */
 let requestWindowIssue: string | null = null
+/** 当前生效的速度视图展示方式；register 时按 userConfig 重建，模块重载即回到默认值。 */
+let panelViewMode: PanelViewMode = DEFAULT_PANEL_VIEW_MODE
+/** 当前生效的宽视图起始列数；register 时按 userConfig 重建，模块重载即回到默认值。 */
+let wideMinColumns = DEFAULT_WIDE_MIN_COLUMNS
+/** 当前生效的面板列宽像素系数；register 时按 userConfig 重建，模块重载即回到默认值。 */
+let panelColumnPx = DEFAULT_PANEL_COLUMN_PX
+/** 展示方式配置无效时的回退原因，由 session.start 写调试日志。 */
+let viewConfigIssue: string | null = null
 
 /**
  * 字符→token 的默认比例：还没有校准样本时使用。
@@ -794,6 +866,33 @@ function applyRequestWindowConfig(options: PluginOptions): void {
   }
   requestWindow = DEFAULT_REQUEST_WINDOW
   requestWindowIssue = `宽面板请求窗口无效（${String(raw)}），已回退默认 ${DEFAULT_REQUEST_WINDOW} 个`
+}
+
+/**
+ * 按 userConfig 重建速度视图展示方式与宽视图起始列数。
+ *
+ * <p>字段：panelViewMode（三态枚举，默认「双视图切换」）与 wideMinColumns（字符列数，
+ * 默认 64）。枚举值不在已知选项内、列数缺失或非正数时回退默认值，并记录回退原因供
+ * session.start 写调试日志；宿主已按类型校验，这里只检查业务约束。配置改动会重新
+ * 加载模块并再次执行本函数。</p>
+ */
+function applyViewConfig(options: PluginOptions): void {
+  const rawMode = options['panelViewMode']
+  if ((PANEL_VIEW_MODES as readonly unknown[]).includes(rawMode)) {
+    panelViewMode = rawMode as PanelViewMode
+    viewConfigIssue = null
+  } else {
+    panelViewMode = DEFAULT_PANEL_VIEW_MODE
+    viewConfigIssue = `展示方式无效（${String(rawMode)}），已回退默认「${DEFAULT_PANEL_VIEW_MODE}」`
+  }
+  const rawColumns = options['wideMinColumns']
+  const columns = typeof rawColumns === 'number' ? rawColumns : Number(rawColumns)
+  wideMinColumns =
+    Number.isFinite(columns) && columns > 0 ? Math.round(columns) : DEFAULT_WIDE_MIN_COLUMNS
+  const rawColumnPx = options['panelColumnPx']
+  const columnPx = typeof rawColumnPx === 'number' ? rawColumnPx : Number(rawColumnPx)
+  panelColumnPx =
+    Number.isFinite(columnPx) && columnPx > 0 ? columnPx : DEFAULT_PANEL_COLUMN_PX
 }
 
 /**
@@ -2049,6 +2148,25 @@ function registerUi(on: On): void {
     const current = await read($, view)
     const confirmingReset = canResetSession ? await read($, resetConfirming) : false
     const confirmingClear = canClearEnhance ? await read($, clearConfirming) : false
+    // 手动切换覆盖值只在「双视图切换」模式下读取；强制模式不读取，也不受其影响。
+    const speedViewOverride =
+      panelViewMode === '双视图切换' ? await read($, viewOverride) : null
+    // 速度视图宽窄的最终取值：仅窄/仅宽强制布局；双视图切换未手动选择时按面板列数判断，
+    // 手动选择后以覆盖值为准。终端没有 Svg，宽视图的图表无法渲染，始终走窄视图。
+    // 提到 hook 顶层是因为页签行的切换按钮与 speedView 布局必须共用同一份判断。
+    const autoWide = e.props.bodyColumns >= wideMinColumns
+    const speedWide =
+      e.surface === 'terminal' || panelViewMode === '仅窄面板'
+        ? false
+        : panelViewMode === '仅宽面板'
+          ? true
+          : speedViewOverride === null
+            ? autoWide
+            : speedViewOverride === 'wide'
+    // 切换按钮只在桌面、双视图切换模式且停在速度页签时出现：其他视图下它控制不了
+    // 眼前的内容，显示出来只会让人困惑。
+    const canToggleView =
+      e.surface !== 'terminal' && panelViewMode === '双视图切换' && current === 'speed'
     const list = await read($, rounds)
     // 请求级读数只用于宽面板；不落库，重启或 rewind 后为空时由轮次数据回退。
     const requestList = await read($, requests)
@@ -2149,8 +2267,8 @@ function registerUi(on: On): void {
     // 宽面板按模型请求（一轮内的一个 step）展示，窄面板按轮次：请求级能看出同一轮里
     // 各次调用被工具间隙摊平前的真实速度；窄面板没有图表空间，轮级更易读。
     const speedView = () => {
-      // 面板够宽才画图表：请求/轮次各占一列。窄面板与终端按轮次，纵向铺开 50 轮。
-      const wide = e.surface !== 'terminal' && e.props.bodyColumns >= 64
+      // 宽窄取值在 hook 顶层统一计算：页签行按钮与视图布局共用同一份判断。
+      const wide = speedWide
       // 宽面板取最近 N 个请求（N 来自 userConfig，默认 20，上限 200）；只含主会话请求，
       // 子代理请求不进本数组。不落库，重启或 rewind 后不足 REQUEST_MIN_POINTS 条时回退
       // 轮次，避免三张图空着或只剩一两根柱子；标题会标注积累进度。
@@ -2216,48 +2334,65 @@ function registerUi(on: On): void {
       // 窄侧栏与终端不画折线，只保留块条或字符条，不出现半截图。
       const trend = points.map(p => p.tps)
       const showChart = wide && trend.length >= 2
-      // 图表像素宽度随面板列数增长：每列按 7.6px 保守估算（宁可略窄也不越过槽位），下界 540 保持窄面板
-      // 刻度不被压缩，上界 1080 避免超宽面板把绘图区拉成细线。
-      const chartWidth = Math.min(1080, Math.max(540, Math.round(e.props.bodyColumns * 7.6)))
+      // 图表像素宽度随面板列数增长：每列按配置的列宽系数换算并向下取整。宿主只给字符
+      // 列数、没有像素宽度 API，系数偏大会横向滚动、偏小则右侧留白；可在 userConfig 的
+      // panelColumnPx 中按实际窗口校准。下界 240 保证窄面板下图表仍可绘制，上界 1080
+      // 避免超宽面板把绘图区拉成细线。
+      const chartWidth = Math.min(
+        1080,
+        Math.max(240, Math.floor(e.props.bodyColumns * panelColumnPx)),
+      )
       // 高度按面板可用行数分配：面板由用户拖拽，早期只按宽度算图高，拉高时多出的行
       // 全留在底部，拉矮时又把块条挤进滚动区。预算顺序为固定文本 → 块条 → 两块图，
       // 剩余像素按 4:6 分给折线与柱状图；取不到行数时退回按宽度的旧口径（0.37 + 0.56）。
       const bodyRows = e.props.scroll?.bodyRows ?? 0
+      // 明细每行的高度由两个子元素决定：SvgTag 只画 BAR_ROW_HEIGHT，行高由右侧数值
+      // Text 撑开。桌面端实测该行距约 14px（像素测量：30 行中距 14/15px），与
+      // PANE_ROW_PX 的 18px 不同；按 18px 预算会让 30 条明细高估约 120px，高估空间
+      // 从图预算里扣掉、图缩到保底后变成底部空白。明细与文本行预算均按实测行高计，
+      // 面板总空间仍按宿主行数 × PANE_ROW_PX 换算。
+      const barRowBudgetPx = Math.max(BAR_ROW_HEIGHT, DETAIL_ROW_PX)
       const svgBudget =
         bodyRows > 0
           ? Math.max(
               0,
               bodyRows * PANE_ROW_PX -
-                SPEED_FIXED_TEXT_ROWS * PANE_ROW_PX -
+                SPEED_FIXED_TEXT_ROWS * DETAIL_ROW_PX -
                 SPEED_GAP_PX -
-                points.length * BAR_ROW_HEIGHT,
+                points.length * barRowBudgetPx,
             )
           : Math.round(chartWidth * 0.93)
-      // 两块图共用一份预算；上下限沿用早期口径（折线不低于 110、柱状不低于 160），
-      // 上限防止超高面板把折线拉成陡壁、把柱子拉成细条。
-      const svgTotal = Math.min(860, Math.max(270, svgBudget))
-      const chartHeight = Math.min(300, Math.max(110, Math.round(svgTotal * 0.4)))
-      const chartSvg = showChart ? speedChartSvg(trend, level.color ?? '#17C964', chartWidth, chartHeight) : ''
-      // 块条长度基准固定取 userConfig（默认 300 t/s）：读数按绝对比例点亮，不同轮次、
-      // 不同会话的条长才可比。峰值超过基准时一律点亮全部格子，不再按峰值上浮，
-      // 保证「满格」就是配置值本身、说明文字与条长始终同口径；代价是多个读数同时
-      // 超过基准时彼此失去分辨率，需要更细对比时调大配置值即可。
-      // 这里只决定条长；颜色统一由 speedColor 按配置的满格刻度取档。
+      // 满格基准固定取 userConfig（默认 300 t/s）：折线纵轴、柱高、块条长度与颜色
+      // 全部按这个绝对基准表达，同一读数在三张图中占据同一比例，不同轮次、不同会话
+      // 才能直接比较。峰值超过基准时柱与块条一律顶到满格、折线点钳在上沿，不再按
+      // 峰值上浮，保证「满格」就是配置值本身，说明文字与图形始终同口径；代价是读数
+      // 普遍远低于基准时分布分辨率下降，需要更细对比时调整配置值即可。
       const barFullScale = barFullScaleTps
-      // 宽面板柱状图：与折线图共用同一份高度预算，柱色走 speedColor 的统一分档；
-      // 柱高仍按图表自身峰值自适应，保留分布分辨率。
-      const barsHeight = Math.min(460, Math.max(160, Math.round(svgTotal * 0.6)))
+      // 两块图共用一份预算；保底 220 与两图下限（折线 90 + 柱状 130）对齐，预算不足时
+      // 图按保底绘制，面板极矮（约 40 行以下）时明细与图仍无法全部放下，滚动不可避免。
+      // 上限防止超高面板把折线拉成陡壁、把柱子拉成细条。
+      const svgTotal = Math.min(860, Math.max(220, svgBudget))
+      const chartHeight = Math.min(300, Math.max(90, Math.round(svgTotal * 0.4)))
+      const chartSvg = showChart
+        ? speedChartSvg(trend, level.color ?? '#17C964', barFullScale, chartWidth, chartHeight)
+        : ''
+      // 宽面板柱状图：与折线图共用同一份高度预算，柱高与柱色同按配置满格刻度，
+      // 与块条口径一致，保证同一读数在三处占据同一比例。
+      const barsHeight = Math.min(460, Math.max(130, Math.round(svgTotal * 0.6)))
       const barColors = points.map(p => speedColor(p.tps) ?? '#17C964')
-      const barsSvg = showChart ? speedBarsSvg(trend, barColors, chartWidth, barsHeight) : ''
-      // 窄面板块条：序号 2 列 + 两个间距 + 数值列，其余列给条；按 7.6px/列换算，与图表
-      // 宽度同一口径。数值列按本轮读数的实际字符数取 4–6 列：常规 5 字符时条能多占约
-      // 10%，出现 1000 t/s 以上的 6 字符读数时自动让出一列，避免换行破坏行高。
-      // 数值省略 " t/s"，单位已在标题里标明。
+      const barsSvg = showChart ? speedBarsSvg(trend, barColors, barFullScale, chartWidth, barsHeight) : ''
+      // 窄面板块条：序号 2 列 + 两个间距 + 数值列，其余列给条；按同样的列宽系数换算并
+      // 向下取整，与图表宽度同一口径。数值列按本轮读数的实际字符数取 4–6 列：常规
+      // 5 字符时条能多占约 10%，出现 1000 t/s 以上的 6 字符读数时自动让出一列，避免
+      // 换行破坏行高。数值省略 " t/s"，单位已在标题里标明。
       const valueCols = Math.max(
         4,
         Math.min(6, points.reduce((n, p) => Math.max(n, p.tps.toFixed(1).length), 3)),
       )
-      const barRowPx = Math.max(40, Math.round((e.props.bodyColumns - (4 + valueCols)) * 7.6))
+      const barRowPx = Math.max(
+        40,
+        Math.floor((e.props.bodyColumns - (4 + valueCols)) * panelColumnPx),
+      )
 
       return (
         <Box flexDirection="column" gap={1}>
@@ -2277,7 +2412,7 @@ function registerUi(on: On): void {
             <Box flexDirection="column">
               <Text size="caption" weight="bold">速度趋势</Text>
               <Text dimColor size="caption">
-                {useRequests ? '仅主会话请求，子代理不计入；面积层表示相对高低' : '面积层表示相对高低，末端标注最新读数'}
+                {useRequests ? '仅主会话请求，子代理不计入；' : ''}纵轴按满格 {barFullScaleTps} t/s 比例，面积层表示相对高低，末端标注最新读数
               </Text>
               <SvgTag
                 source={chartSvg}
@@ -2304,7 +2439,7 @@ function registerUi(on: On): void {
                   <Box flexDirection="column">
                     <Text size="caption" weight="bold">逐{granularity}柱状图</Text>
                     <Text dimColor size="caption">
-                      最近 {points.length} {granularity} · 柱高按各点峰值自适应，柱顶为精确读数，颜色按满格 {barFullScaleTps} 比例分 5 档
+                      最近 {points.length} {granularity} · 柱高与颜色均按满格 {barFullScaleTps} t/s 比例，柱顶为精确读数
                     </Text>
                   </Box>
                   <SvgTag
@@ -2942,11 +3077,28 @@ function registerUi(on: On): void {
 
     return (
       <Box flexDirection="column" gap={1}>
-        <Box flexDirection="row" gap={1}>
+        {/* 页签行：四个页签靠左，速度视图的宽/窄切换按钮靠最右——显式面板宽度加弹性
+            占位把按钮推到最右。按钮用双向箭头 ↔ 表示来回切换：宿主字体没有 toggle
+            开关字形，按钮内也只接受文字，箭头是语义最接近的切换符号。plain 去掉终端
+            chrome，dimColor 让图标安静，悬停或聚焦时恢复全亮；按钮只在速度页签、
+            双视图切换模式下出现。 */}
+        <Box flexDirection="row" width={e.props.bodyColumns} gap={1}>
           {tab('speed', '速度')}
           {tab('enhance', '增强')}
           {tab('session', '会话')}
           {tab('agents', '代理')}
+          <Box flexGrow={1} />
+          {canToggleView && (
+            <Button
+              key="toggle-speed-view"
+              label="↔"
+              plain
+              dimColor
+              onPress={() => {
+                void update($, viewOverride, () => (speedWide ? 'narrow' : 'wide'))
+              }}
+            />
+          )}
         </Box>
         {current === 'speed' && speedView()}
         {current === 'enhance' && enhanceView()}
@@ -2966,6 +3118,7 @@ export const register: Register = (on, options) => {
   applyLatencyConfig(options)
   applySpeedConfig(options)
   applyRequestWindowConfig(options)
+  applyViewConfig(options)
   applyResetConfig(options)
   registerCollectors(on)
   registerUi(on)
@@ -3015,6 +3168,9 @@ export const register: Register = (on, options) => {
     }
     if (requestWindowIssue) {
       $.ui.log(`usage-toolbar: ${requestWindowIssue}`, { to: 'debug' })
+    }
+    if (viewConfigIssue) {
+      $.ui.log(`usage-toolbar: ${viewConfigIssue}`, { to: 'debug' })
     }
     void startHistoryLoad($)
     await $.command.register({ name: 'usagebar', description: '打开用量面板' })
