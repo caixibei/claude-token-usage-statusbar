@@ -136,12 +136,10 @@ const STATUS_FLUSH_MS = 500
  */
 const PANE_ROW_PX = 18
 /**
- * 速度视图里除图表与块条之外的固定文本行数：标题、主数值、趋势图题与说明、指标行、
- * 柱状图题与说明、明细图题与说明。趋势说明在约 500px 宽的面板下会折成两行，实测
- * 共 10 行；按 9 行预算会让图多吃折行占用的空间，20 条明细时溢出触发滚动条，
- * 因此保留折行余量。
+ * 速度视图高度预算的安全余量（像素）：吸收折行估算与实际 gap 的 1 行偏差。
+ * 观察到的历次溢出都只有十几像素；宁可留 1 行空白，也不让内容触发滚动条。
  */
-const SPEED_FIXED_TEXT_ROWS = 10
+const SPEED_SAFETY_PX = 14
 /**
  * 速度视图明细行与说明文本行的实测行高（像素）。
  *
@@ -157,6 +155,32 @@ const DETAIL_ROW_PX = 14
  * 留 2px 余量，避免 1–2px 溢出触发滚动条。
  */
 const SPEED_GAP_PX = 100
+
+/**
+ * 估算说明文本在给定字符列数下的折行行数。
+ *
+ * <p>Pane 按字符网格排版：中日韩文字与全角标点占 2 列，其余字符占 1 列。速度视图
+ * 三处图题说明的长度固定，但折行行数随面板宽度变化——固定按 9/10 行预留会在窄
+ * 面板下低估（实测 440px 宽时三处说明各折两行，按 10 行预留溢出 16px 触发滚动条），
+ * 因此预算必须按实际列数折算。</p>
+ */
+const captionRows = (text: string, columns: number): number => {
+  if (columns <= 0) return 1
+  let cells = 0
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0
+    const wide =
+      (code >= 0x1100 && code <= 0x115f) ||
+      (code >= 0x2e80 && code <= 0xa4cf) ||
+      (code >= 0xac00 && code <= 0xd7a3) ||
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0xfe30 && code <= 0xfe4f) ||
+      (code >= 0xff00 && code <= 0xff60) ||
+      (code >= 0xffe0 && code <= 0xffe6)
+    cells += wide ? 2 : 1
+  }
+  return Math.max(1, Math.ceil(cells / columns))
+}
 /** 块条每行的绘制高度；比早期 10px 略松，行距由它自身撑开，不需要额外的行间 gap。 */
 const BAR_ROW_HEIGHT = 12
 
@@ -2346,6 +2370,18 @@ function registerUi(on: On): void {
       // 全留在底部，拉矮时又把块条挤进滚动区。预算顺序为固定文本 → 块条 → 两块图，
       // 剩余像素按 4:6 分给折线与柱状图；取不到行数时退回按宽度的旧口径（0.37 + 0.56）。
       const bodyRows = e.props.scroll?.bodyRows ?? 0
+      // 三处图题说明的实际文本：既用于渲染，也用于按面板列数折算折行行数。说明文字
+      // 随宽度折行（约 440px 宽时三处各折两行），渲染与预算必须用同一份拼接结果。
+      const trendDesc = `${useRequests ? '仅主会话请求，子代理不计入；' : ''}纵轴按满格 ${barFullScaleTps} t/s 比例，面积层表示相对高低，末端标注最新读数`
+      const barsDesc = `最近 ${points.length} ${granularity} · 柱高与颜色均按满格 ${barFullScaleTps} t/s 比例，柱顶为精确读数`
+      const listDesc = `最近 ${points.length} ${granularity}${useRequests ? '（仅主会话）' : ''} · 条长按满格 ${barFullScaleTps} t/s 比例，末格按比例部分填充`
+      // 固定文本行数 = 6 个固定行（标题、主数值、三处图题、指标行）+ 三处说明按面板
+      // 列数折行后的行数；不再按固定 9/10 行预留，宽度变化时行数自动跟随。
+      const fixedTextRows =
+        6 +
+        captionRows(trendDesc, e.props.bodyColumns) +
+        captionRows(barsDesc, e.props.bodyColumns) +
+        captionRows(listDesc, e.props.bodyColumns)
       // 明细每行的高度由两个子元素决定：SvgTag 只画 BAR_ROW_HEIGHT，行高由右侧数值
       // Text 撑开。桌面端实测该行距约 14px（像素测量：30 行中距 14/15px），与
       // PANE_ROW_PX 的 18px 不同；按 18px 预算会让 30 条明细高估约 120px，高估空间
@@ -2357,8 +2393,9 @@ function registerUi(on: On): void {
           ? Math.max(
               0,
               bodyRows * PANE_ROW_PX -
-                SPEED_FIXED_TEXT_ROWS * DETAIL_ROW_PX -
+                fixedTextRows * DETAIL_ROW_PX -
                 SPEED_GAP_PX -
+                SPEED_SAFETY_PX -
                 points.length * barRowBudgetPx,
             )
           : Math.round(chartWidth * 0.93)
@@ -2368,19 +2405,23 @@ function registerUi(on: On): void {
       // 峰值上浮，保证「满格」就是配置值本身，说明文字与图形始终同口径；代价是读数
       // 普遍远低于基准时分布分辨率下降，需要更细对比时调整配置值即可。
       const barFullScale = barFullScaleTps
-      // 两块图共用一份预算；保底 220 与两图下限（折线 90 + 柱状 130）对齐，预算不足时
-      // 图按保底绘制，面板极矮（约 40 行以下）时明细与图仍无法全部放下，滚动不可避免。
-      // 上限防止超高面板把折线拉成陡壁、把柱子拉成细条。
-      const svgTotal = Math.min(860, Math.max(220, svgBudget))
-      const chartHeight = Math.min(300, Math.max(90, Math.round(svgTotal * 0.4)))
-      const chartSvg = showChart
-        ? speedChartSvg(trend, level.color ?? '#17C964', barFullScale, chartWidth, chartHeight)
-        : ''
+      // 两块图共用一份预算。不设保底：预算不足时图按剩余空间缩小，宁可图小也不让
+      // 内容溢出触发滚动条（要求任何明细条数下都不出现滚动条）；上限防止超高面板
+      // 把折线拉成陡壁、把柱子拉成细条。高度为 0 时对应图不绘制。
+      const svgTotal = Math.min(860, Math.max(0, svgBudget))
+      const chartHeight = Math.min(300, Math.max(0, Math.round(svgTotal * 0.4)))
+      const chartSvg =
+        showChart && chartHeight > 0
+          ? speedChartSvg(trend, level.color ?? '#17C964', barFullScale, chartWidth, chartHeight)
+          : ''
       // 宽面板柱状图：与折线图共用同一份高度预算，柱高与柱色同按配置满格刻度，
       // 与块条口径一致，保证同一读数在三处占据同一比例。
-      const barsHeight = Math.min(460, Math.max(130, Math.round(svgTotal * 0.6)))
+      const barsHeight = Math.min(460, Math.max(0, Math.round(svgTotal * 0.6)))
       const barColors = points.map(p => speedColor(p.tps) ?? '#17C964')
-      const barsSvg = showChart ? speedBarsSvg(trend, barColors, barFullScale, chartWidth, barsHeight) : ''
+      const barsSvg =
+        showChart && barsHeight > 0
+          ? speedBarsSvg(trend, barColors, barFullScale, chartWidth, barsHeight)
+          : ''
       // 窄面板块条：序号 2 列 + 两个间距 + 数值列，其余列给条；按同样的列宽系数换算并
       // 向下取整，与图表宽度同一口径。数值列按本轮读数的实际字符数取 4–6 列：常规
       // 5 字符时条能多占约 10%，出现 1000 t/s 以上的 6 字符读数时自动让出一列，避免
@@ -2411,9 +2452,7 @@ function registerUi(on: On): void {
           {chartSvg !== '' && SvgTag !== null && (
             <Box flexDirection="column">
               <Text size="caption" weight="bold">速度趋势</Text>
-              <Text dimColor size="caption">
-                {useRequests ? '仅主会话请求，子代理不计入；' : ''}纵轴按满格 {barFullScaleTps} t/s 比例，面积层表示相对高低，末端标注最新读数
-              </Text>
+              <Text dimColor size="caption">{trendDesc}</Text>
               <SvgTag
                 source={chartSvg}
                 alt={`最近 ${trend.length} ${granularity}生成速度趋势，最新 ${latest === null ? '—' : latest.toFixed(1)} t/s`}
@@ -2433,14 +2472,12 @@ function registerUi(on: On): void {
             <Text dimColor size="caption">{useRequests ? '还没有可展示的请求' : '还没有完成的轮次'}</Text>
           ) : (
             <Box flexDirection="column" gap={1}>
-              {showChart && SvgTag !== null && (
+              {barsSvg !== '' && SvgTag !== null && (
                 // 宽面板保留垂直柱状图：柱顶有数值、底部有读数序号、左侧有刻度。
                 <Box flexDirection="column" gap={1}>
                   <Box flexDirection="column">
                     <Text size="caption" weight="bold">逐{granularity}柱状图</Text>
-                    <Text dimColor size="caption">
-                      最近 {points.length} {granularity} · 柱高与颜色均按满格 {barFullScaleTps} t/s 比例，柱顶为精确读数
-                    </Text>
+                    <Text dimColor size="caption">{barsDesc}</Text>
                   </Box>
                   <SvgTag
                     source={barsSvg}
@@ -2478,10 +2515,7 @@ function registerUi(on: On): void {
                 <Box flexDirection="column">
                   <Box flexDirection="column">
                     <Text size="caption" weight="bold">逐{granularity}明细</Text>
-                    <Text dimColor size="caption">
-                      最近 {points.length} {granularity}
-                      {useRequests ? '（仅主会话）' : ''} · 条长按满格 {barFullScaleTps} t/s 比例，末格按比例部分填充
-                    </Text>
+                    <Text dimColor size="caption">{listDesc}</Text>
                   </Box>
                   <Box flexDirection="column" marginTop={1}>
                     {points.map((point, index) => {
