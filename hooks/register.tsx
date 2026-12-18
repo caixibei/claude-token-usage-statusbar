@@ -122,13 +122,14 @@ const ticker = atom(
  * 会话标题的提炼结果。
  *
  * <p>宿主只允许插件在用户提交消息时通过 classic.UserPromptSubmit 的 sessionTitle
- * 返回值写入标题，因此提炼结果先存进这里，下一次提交消息时再应用。时间前缀在会话
+ * 返回值写入标题，因此提炼结果先存进这里，下一次提交消息时再应用。日期前缀在会话
  * 开始时确定，之后刷新只改摘要，不改前缀。</p>
  */
 const titleState = atom(
   { plugin: 'usage-toolbar', key: 'titleState' } as const,
   null as SessionTitleState | null,
-  { shape: 'title-state-1' },
+  // 前缀从 12 位时间改为 8 位日期，旧形状整体作废，热重载后重新提炼。
+  { shape: 'title-state-2' },
 )
 
 /** 增强记录跨会话存储键；最多保留 200 条。 */
@@ -1032,8 +1033,8 @@ const DEFAULT_TITLE_REFRESH_TURNS = 3
 /**
  * 标题提炼的系统提示词。
  *
- * <p>只让模型输出标题主体：时间前缀由插件拼接，模型写日期会破坏固定格式；限制
- * 20 个汉字是为了让“时间前缀 + 摘要”仍能完整显示在侧栏。最近三轮为主、首条消息
+ * <p>只让模型输出标题主体：日期前缀由插件拼接，模型写日期会破坏固定格式；限制
+ * 20 个汉字是为了让“日期前缀 + 摘要”仍能完整显示在侧栏。最近三轮为主、首条消息
  * 为辅，避免早期目标被后续细节完全冲掉。</p>
  */
 const TITLE_SYSTEM_PROMPT = [
@@ -1084,16 +1085,16 @@ function applyTitleConfig(options: PluginOptions): void {
   titleModel = typeof rawModel === 'string' ? rawModel.trim() : ''
 }
 
-/** 本地时间格式化为 YYYYMMDDHHmm，作为标题的时间前缀。 */
-function titleTimePrefix(at: number): string {
+/** 本地日期格式化为 YYYYMMDD，作为标题前缀。 */
+function titleDatePrefix(at: number): string {
   const date = new Date(at)
   const pad = (value: number) => String(value).padStart(2, '0')
-  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}${pad(date.getHours())}${pad(date.getMinutes())}`
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}`
 }
 
-/** 从已有标题中取 12 位时间前缀；不是本插件的标题格式时返回 null。 */
+/** 从已有标题中取 8 位日期前缀；不是本插件的标题格式时返回 null。 */
 function titlePrefixOf(title: string | undefined): string | null {
-  const match = /^(\d{12})_/.exec((title ?? '').trim())
+  const match = /^(\d{8})_/.exec((title ?? '').trim())
   return match ? (match[1] ?? null) : null
 }
 
@@ -1109,11 +1110,12 @@ function composeSessionTitle(prefix: string, body: string): string {
  * 判断（基本区与扩展 A 区），不依赖 Unicode 属性转义，兼容宿主的编译目标。</p>
  */
 function sanitizeTitleBody(text: string): string {
-  // 模型偶尔会带上“标题：”、解释行或自作主张写出时间前缀；先取第一行、去掉
-  // 这些非标题内容，再按字符白名单清洗，避免固定格式被二次污染。
+  // 模型偶尔会带上“标题：”、解释行或自作主张写出日期前缀；先取第一行、去掉
+  // 这些非标题内容，再按字符白名单清洗，避免固定格式被二次污染。8–12 位都去，
+  // 兼容旧时间前缀与当前日期前缀。
   const source = (text.split(/\r?\n/).find(line => line.trim()) ?? '')
     .replace(/^\s*(?:会话)?标题\s*[:：]?\s*/, '')
-    .replace(/^\s*\d{12}[_\-:：\s]*/, '')
+    .replace(/^\s*\d{8,12}[_\-:：\s]*/, '')
   const kept: string[] = []
   for (const ch of source) {
     const code = ch.codePointAt(0) ?? 0
@@ -1247,7 +1249,7 @@ async function refreshSessionTitle($: EngineInterface): Promise<void> {
   if (!body) return
 
   const now = await $.clock.now()
-  const prefix = previous?.prefix || titleTimePrefix(now)
+  const prefix = previous?.prefix || titleDatePrefix(now)
   const title = composeSessionTitle(prefix, body)
   await update($, titleState, value => ({
     prefix,
@@ -1322,7 +1324,7 @@ function registerTitleHooks(on: On): void {
       const now = await $.clock.now()
       const previous = await read($, titleState)
       const currentTitle = (e.session_title ?? '').trim()
-      const prefix = previous?.prefix || titlePrefixOf(currentTitle) || titleTimePrefix(now)
+      const prefix = previous?.prefix || titlePrefixOf(currentTitle) || titleDatePrefix(now)
       // 插件热重载或恢复会话时，当前消息并不是会话首条消息；此时以最近对话为准，
       // 不能把它当作“会话首条消息”锚点，否则标题会只反映最后一条指令。
       const turns = await $.session.turns()
@@ -1342,7 +1344,7 @@ function registerTitleHooks(on: On): void {
         body = (await requestTitleBody($, prompt, TITLE_FIRST_TIMEOUT_MS)) ?? ''
       }
       if (!body) {
-        // 没有摘要也要保存首条消息与时间前缀，供下一轮刷新使用。
+        // 没有摘要也要保存首条消息与日期前缀，供下一轮刷新使用。
         await update($, titleState, value => ({
           prefix,
           body: '',

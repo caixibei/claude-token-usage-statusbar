@@ -176,13 +176,13 @@ export type TickerState = {
  * 当前会话的标题提炼状态。
  *
  * <p>宿主只允许插件在用户提交消息时通过 classic.UserPromptSubmit 的 sessionTitle
- * 返回值写入标题，因此提炼结果先存进会话状态，下一次提交时再应用。时间前缀在会话
+ * 返回值写入标题，因此提炼结果先存进会话状态，下一次提交时再应用。日期前缀在会话
  * 开始时确定，之后刷新只改摘要，不改前缀。</p>
  */
 export type SessionTitleState = {
-  /** 标题的时间前缀（本地时间 YYYYMMDDHHmm），会话内固定。 */
+  /** 标题的日期前缀（本地日期 YYYYMMDD），会话内固定。 */
   prefix: string
-  /** 提炼出的会话意图摘要，不含时间前缀，不超过 20 个汉字。 */
+  /** 提炼出的会话意图摘要，不含日期前缀，不超过 20 个汉字。 */
   body: string
   /** 最近一次完整标题（prefix_body）；无摘要时为空串。 */
   title: string
