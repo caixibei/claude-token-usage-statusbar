@@ -1,11 +1,20 @@
 import { atom, read, update } from 'claude-code'
-import type { AgentInfo, EngineInterface, On, PluginOptions, Register, SessionUsage } from 'claude-code'
+import type {
+  AgentInfo,
+  EngineInterface,
+  On,
+  PluginOptions,
+  Register,
+  SessionMessage,
+  SessionUsage,
+} from 'claude-code'
 
 import type {
   AgentTotals,
   EnhanceRecord,
   EnhanceState,
   HistoryEntry,
+  SessionTitleState,
   SessionTotals,
   TickerState,
   UsageRequest,
@@ -108,6 +117,18 @@ const ticker = atom(
   { plugin: 'usage-toolbar', key: 'ticker' } as const,
   null as TickerState | null,
   { shape: 'ticker-1' },
+)
+/**
+ * 会话标题的提炼结果。
+ *
+ * <p>宿主只允许插件在用户提交消息时通过 classic.UserPromptSubmit 的 sessionTitle
+ * 返回值写入标题，因此提炼结果先存进这里，下一次提交消息时再应用。时间前缀在会话
+ * 开始时确定，之后刷新只改摘要，不改前缀。</p>
+ */
+const titleState = atom(
+  { plugin: 'usage-toolbar', key: 'titleState' } as const,
+  null as SessionTitleState | null,
+  { shape: 'title-state-1' },
 )
 
 /** 增强记录跨会话存储键；最多保留 200 条。 */
@@ -989,6 +1010,369 @@ function applyResetConfig(options: PluginOptions): void {
   canClearEnhance = options['allowEnhanceClear'] !== '不可重置'
 }
 
+// ---------------------------------------------------------------------------
+// 会话标题提炼
+// ---------------------------------------------------------------------------
+
+/** 摘要最多保留的字符数；标题主体不超过 20 个汉字。 */
+const TITLE_BODY_MAX = 20
+/** 每次提炼读取的最近消息条数：留足余量给工具行，再由轮次截取到最近三轮。 */
+const TITLE_CONTEXT_MESSAGES = 16
+/** 提炼使用的最近轮数：以用户发言为界，向前取三轮。 */
+const TITLE_CONTEXT_ROUNDS = 3
+/** 单条消息送入模型的字符上限：长回复只保留结论，避免挤占提炼上下文。 */
+const TITLE_MESSAGE_LIMIT = 600
+/** 首条消息提交时同步提炼的等待上限（毫秒）：超时放弃，不阻塞本次提交。 */
+const TITLE_FIRST_TIMEOUT_MS = 4000
+/** 后台刷新的等待上限（毫秒）：不阻塞任何用户操作，超时保留原标题。 */
+const TITLE_REFRESH_TIMEOUT_MS = 15000
+/** 默认刷新间隔（轮）：每 3 轮主会话重新提炼一次。 */
+const DEFAULT_TITLE_REFRESH_TURNS = 3
+
+/**
+ * 标题提炼的系统提示词。
+ *
+ * <p>只让模型输出标题主体：时间前缀由插件拼接，模型写日期会破坏固定格式；限制
+ * 20 个汉字是为了让“时间前缀 + 摘要”仍能完整显示在侧栏。最近三轮为主、首条消息
+ * 为辅，避免早期目标被后续细节完全冲掉。</p>
+ */
+const TITLE_SYSTEM_PROMPT = [
+  '你在为一段 Claude 会话提炼标题。',
+  '阅读用户消息与助手回复，判断用户在这段会话中真正想达成的目标；以最近三轮为主，兼顾会话首条消息体现的长期目标。',
+  '输出要求：',
+  '1. 只输出标题本身，不要引号、标点、解释或前后缀；',
+  '2. 使用中文，不超过 20 个汉字，优先 5–10 个字的紧凑表达；',
+  '3. 不写日期、时间、文件路径、工具名或模型名；',
+  '4. 意图仍在变化时，以最近三轮的主导目标为准。',
+].join('\n')
+
+/** 是否自动提炼会话标题；来自 userConfig 的 autoSessionTitle，默认开启。 */
+let autoSessionTitle = true
+/** 标题刷新间隔（轮）；来自 userConfig 的 titleRefreshTurns，默认 3。 */
+let titleRefreshTurns = DEFAULT_TITLE_REFRESH_TURNS
+/** 标题提炼使用的模型；空串跟随当前会话模型。 */
+let titleModel = ''
+/** 标题配置无效时的回退原因，由 session.start 写调试日志。 */
+let titleConfigIssue: string | null = null
+/** 进行中的后台提炼；同一时间只允许一次，避免连续轮次叠加模型调用。 */
+let titleRefreshTask: Promise<void> | null = null
+
+/**
+ * 按 userConfig 重建会话标题提炼配置。
+ *
+ * <p>字段：autoSessionTitle（开关，默认「开启」）、titleRefreshTurns（刷新间隔，默认
+ * 3 轮）、titleModel（提炼模型，空串跟随会话模型）。刷新间隔缺失或非正数时回退默认值，
+ * 合法值限制在 1–50 轮；宿主已按类型校验，这里只检查业务约束。配置改动会重新加载
+ * 模块并再次执行本函数。</p>
+ */
+function applyTitleConfig(options: PluginOptions): void {
+  autoSessionTitle = options['autoSessionTitle'] !== '关闭'
+
+  const rawTurns = options['titleRefreshTurns']
+  const turns = typeof rawTurns === 'number' ? rawTurns : Number(rawTurns)
+  if (Number.isFinite(turns) && turns >= 1) {
+    titleRefreshTurns = Math.min(50, Math.max(1, Math.round(turns)))
+    titleConfigIssue = null
+  } else {
+    titleRefreshTurns = DEFAULT_TITLE_REFRESH_TURNS
+    if (rawTurns !== undefined && rawTurns !== null && rawTurns !== '') {
+      titleConfigIssue = `标题刷新间隔无效（${String(rawTurns)}），已回退默认 ${DEFAULT_TITLE_REFRESH_TURNS} 轮`
+    }
+  }
+
+  const rawModel = options['titleModel']
+  titleModel = typeof rawModel === 'string' ? rawModel.trim() : ''
+}
+
+/** 本地时间格式化为 YYYYMMDDHHmm，作为标题的时间前缀。 */
+function titleTimePrefix(at: number): string {
+  const date = new Date(at)
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}${pad(date.getHours())}${pad(date.getMinutes())}`
+}
+
+/** 从已有标题中取 12 位时间前缀；不是本插件的标题格式时返回 null。 */
+function titlePrefixOf(title: string | undefined): string | null {
+  const match = /^(\d{12})_/.exec((title ?? '').trim())
+  return match ? (match[1] ?? null) : null
+}
+
+/** 组合完整标题；摘要为空时返回空串，表示尚无可用标题。 */
+function composeSessionTitle(prefix: string, body: string): string {
+  return body ? `${prefix}_${body}` : ''
+}
+
+/**
+ * 清洗模型输出：去掉引号、标点与空白，只保留汉字、字母与数字，并截到 20 个字符。
+ *
+ * <p>标题要放进侧栏，“一句话 + 标点”会让格式失控，这里只留语义字符。汉字按码位
+ * 判断（基本区与扩展 A 区），不依赖 Unicode 属性转义，兼容宿主的编译目标。</p>
+ */
+function sanitizeTitleBody(text: string): string {
+  // 模型偶尔会带上“标题：”、解释行或自作主张写出时间前缀；先取第一行、去掉
+  // 这些非标题内容，再按字符白名单清洗，避免固定格式被二次污染。
+  const source = (text.split(/\r?\n/).find(line => line.trim()) ?? '')
+    .replace(/^\s*(?:会话)?标题\s*[:：]?\s*/, '')
+    .replace(/^\s*\d{12}[_\-:：\s]*/, '')
+  const kept: string[] = []
+  for (const ch of source) {
+    const code = ch.codePointAt(0) ?? 0
+    const isHan = (code >= 0x3400 && code <= 0x9fff) || (code >= 0xf900 && code <= 0xfaff)
+    const isAscii = /[A-Za-z0-9]/.test(ch)
+    if (isHan || isAscii) kept.push(ch)
+    if (kept.length >= TITLE_BODY_MAX) break
+  }
+  return kept.join('')
+}
+
+/** 单条消息压成一行并截断，避免长回复挤占提炼上下文。 */
+function compactTitleMessage(text: string): string {
+  return text.replace(/\s+/g, ' ').trim().slice(0, TITLE_MESSAGE_LIMIT)
+}
+
+/**
+ * 从消息读取结果里筛出带文本的对话行。
+ *
+ * <p>{@code $.session.messages} 的返回类型同时覆盖“Messages API 形式”（没有 text）
+ * 与普通行；本功能只读普通行。用 role + text 做结构判断，避免 as:'api' 形状混入。</p>
+ */
+function titleTextRows(rows: readonly unknown[]): SessionMessage[] {
+  return rows.filter((row): row is SessionMessage => {
+    const candidate = row as { role?: unknown; text?: unknown }
+    return (
+      (candidate.role === 'user' || candidate.role === 'assistant') &&
+      typeof candidate.text === 'string'
+    )
+  })
+}
+
+/**
+ * 从尾部截取最近 N 轮：从最后一条用户发言向前数，凑满 N 条用户消息为止。
+ *
+ * <p>宿主消息流里夹着工具调用与工具结果，单纯按条数截取可能只覆盖一两轮；以用户
+ * 发言为界能稳定覆盖“最后三轮”，并保留这些轮次里助手的回复。</p>
+ */
+function lastTitleRounds(
+  rows: readonly SessionMessage[],
+  rounds: number,
+): readonly SessionMessage[] {
+  let start = 0
+  let users = 0
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const row = rows[index]
+    if (!row || row.role !== 'user' || !compactTitleMessage(row.text)) continue
+    users += 1
+    if (users >= rounds) {
+      start = index
+      break
+    }
+  }
+  return rows.slice(start)
+}
+
+/**
+ * 组装标题提炼的输入：优先带上会话首条消息锚定整体目标，再列最近几轮对话。
+ *
+ * <p>最近消息只取文本，工具调用与结果不进入提示词：用户意图体现在用户说了什么、
+ * 助手最后给出了什么结论，工具细节只会稀释标题。</p>
+ */
+function buildTitlePrompt(rows: readonly SessionMessage[], firstPrompt: string | undefined): string {
+  const lines: string[] = []
+  const first = firstPrompt ? compactTitleMessage(firstPrompt) : ''
+  if (first) lines.push(`【会话首条消息】${first}`)
+  lines.push('【最近对话】')
+  for (const row of rows) {
+    const text = compactTitleMessage(row.text)
+    if (!text) continue
+    lines.push(`${row.role === 'user' ? '用户' : '助手'}：${text}`)
+  }
+  return lines.join('\n')
+}
+
+/**
+ * 调用模型提炼标题摘要。
+ *
+ * <p>模型来自 titleModel，留空时跟随当前会话模型；maxTokens 与 effort 都压到最低，
+ * 标题只需要一句话。失败、被中断或输出被清洗为空时返回 null，不清空已有标题。</p>
+ */
+async function requestTitleBody(
+  $: EngineInterface,
+  prompt: string,
+  timeoutMs: number,
+): Promise<string | null> {
+  const model = titleModel || (await $.session.model())
+  const result = await $.model.complete({
+    model,
+    system: TITLE_SYSTEM_PROMPT,
+    prompt,
+    maxTokens: 64,
+    effort: 'low',
+    timeoutMs,
+  })
+  if (!result.isAnswered) {
+    $.ui.log(`usage-toolbar: 标题提炼未返回文本 ${result.reason}`, { to: 'debug' })
+    return null
+  }
+  const body = sanitizeTitleBody(result.text)
+  if (!body) {
+    $.ui.log('usage-toolbar: 标题提炼结果为空', { to: 'debug' })
+    return null
+  }
+  return body
+}
+
+/**
+ * 后台重提炼当前会话的标题，结果写入会话状态，等下一次提交消息时应用。
+ *
+ * <p>数据来源：最近 3 轮对话（$.session.messages({ last })）与会话首条消息；结果
+ * 去向：titleState，由 classic.UserPromptSubmit 钩子写入宿主标题。模型调用失败、
+ * 被中断或输出为空时保留原标题，只记调试日志。</p>
+ */
+async function refreshSessionTitle($: EngineInterface): Promise<void> {
+  const rows = await $.session.messages({ last: TITLE_CONTEXT_MESSAGES })
+  if (!Array.isArray(rows) || rows.length === 0) {
+    $.ui.log('usage-toolbar: 标题刷新跳过：读不到最近消息', { to: 'debug' })
+    return
+  }
+  const previous = await read($, titleState)
+  const prompt = buildTitlePrompt(
+    lastTitleRounds(titleTextRows(rows), TITLE_CONTEXT_ROUNDS),
+    previous?.firstPrompt,
+  )
+  if (!prompt.includes('用户：')) {
+    $.ui.log('usage-toolbar: 标题刷新跳过：最近消息里没有用户发言', { to: 'debug' })
+    return
+  }
+  const body = await requestTitleBody($, prompt, TITLE_REFRESH_TIMEOUT_MS)
+  if (!body) return
+
+  const now = await $.clock.now()
+  const prefix = previous?.prefix || titleTimePrefix(now)
+  const title = composeSessionTitle(prefix, body)
+  await update($, titleState, value => ({
+    prefix,
+    body,
+    title,
+    generatedAt: now,
+    firstPrompt: value?.firstPrompt ?? previous?.firstPrompt,
+  }))
+  $.ui.log(`usage-toolbar: 会话标题已刷新 ${title}`, { to: 'debug' })
+}
+
+/**
+ * 轮次结束后安排一次后台刷新。
+ *
+ * <p>只处理主会话（调用方已过滤子代理）。尚未生成过摘要时每轮都补一次；已有摘要时
+ * 按配置的刷新间隔跳过。同一时间只允许一个提炼任务，连续轮次不会叠加模型调用。</p>
+ */
+function scheduleTitleRefresh($: EngineInterface, turns: number): void {
+  if (!autoSessionTitle || titleRefreshTask) return
+  titleRefreshTask = (async () => {
+    try {
+      const current = await read($, titleState)
+      // 第一轮结束必定刷新一次：首轮标题只看到第一条消息，需要结合首个回复校正；
+      // 之后按配置间隔刷新，避免每轮都付一次模型调用。
+      if (current?.body && turns !== 1 && turns % titleRefreshTurns !== 0) return
+      await refreshSessionTitle($)
+    } catch (error) {
+      $.ui.log(`usage-toolbar: 标题刷新失败 ${String(error)}`, { to: 'debug' })
+    } finally {
+      titleRefreshTask = null
+    }
+  })()
+}
+
+/**
+ * 临时诊断：把标题钩子的执行情况写到插件目录，确认当前加载的插件副本与钩子是否触发。
+ *
+ * <p>仅用于本次运行时验证，文件位置还能区分插件是从工作区还是安装缓存加载；
+ * 验证完成后与调用点一并删除。</p>
+ */
+async function debugTitle($: EngineInterface, message: string): Promise<void> {
+  try {
+    await $.fs.write(
+      `${$.plugin.root}/.title-debug.log`,
+      `${new Date().toISOString()} ${message}\n`,
+    )
+  } catch (error) {
+    $.ui.log(`usage-toolbar: 标题诊断写入失败 ${String(error)}`, { to: 'debug' })
+  }
+}
+
+/**
+ * 注册会话标题相关的经典钩子。
+ *
+ * <p>宿主只接受经典钩子返回的 sessionTitle：在用户提交消息时写入，桌面端再通过
+ * 引擎的标题同步更新侧栏；用户手动重命名后标题来源变为用户，宿主不会再接受引擎
+ * 标题，因此这里不额外判断重命名。首条消息提交时同步提炼一次，让标题在会话开始时
+ * 就出现；之后使用轮次结束后的后台结果。斜杠命令不参与提炼。</p>
+ */
+function registerTitleHooks(on: On): void {
+  on('classic.UserPromptSubmit', async ($, e, next) => {
+    // TODO(2026-12-18) 临时诊断：确认经典钩子是否被宿主触发、当前加载的是哪个插件副本；
+    // 验证标题写入后删除本段与 debugTitle。
+    await debugTitle($, `hook 触发 current=${e.session_title ?? '-'} prompt=${(e.prompt ?? '').slice(0, 40)}`)
+    const result = await next(e)
+    if (!autoSessionTitle) return result
+
+    const promptText = (e.prompt ?? '').trim()
+    if (!promptText) return result
+
+    try {
+      const now = await $.clock.now()
+      const previous = await read($, titleState)
+      const currentTitle = (e.session_title ?? '').trim()
+      const prefix = previous?.prefix || titlePrefixOf(currentTitle) || titleTimePrefix(now)
+      // 插件热重载或恢复会话时，当前消息并不是会话首条消息；此时以最近对话为准，
+      // 不能把它当作“会话首条消息”锚点，否则标题会只反映最后一条指令。
+      const turns = await $.session.turns()
+      const isOpening = turns === 0 && previous === null
+      const firstPrompt = previous?.firstPrompt || (isOpening ? compactTitleMessage(promptText) : undefined)
+
+      let body = previous?.body ?? ''
+      if (!body && previous === null && !promptText.startsWith('/')) {
+        // 只在会话第一条消息上同步提炼：此时没有历史对话可读，只用这条消息让标题
+        // 开局即出现。热重载或恢复会话时补读最近对话，避免只用当前消息。
+        // 首条提炼失败后不再阻塞后续提交，交给轮次结束后的后台刷新。
+        const rows = isOpening ? [] : await $.session.messages({ last: TITLE_CONTEXT_MESSAGES })
+        const prompt = buildTitlePrompt(
+          Array.isArray(rows) ? lastTitleRounds(titleTextRows(rows), TITLE_CONTEXT_ROUNDS) : [],
+          firstPrompt,
+        )
+        body = (await requestTitleBody($, prompt, TITLE_FIRST_TIMEOUT_MS)) ?? ''
+      }
+      if (!body) {
+        // 没有摘要也要保存首条消息与时间前缀，供下一轮刷新使用。
+        await update($, titleState, value => ({
+          prefix,
+          body: '',
+          title: '',
+          generatedAt: value?.generatedAt ?? 0,
+          firstPrompt,
+        }))
+        return result
+      }
+
+      const title = composeSessionTitle(prefix, body)
+      await update($, titleState, () => ({
+        prefix,
+        body,
+        title,
+        generatedAt: now,
+        firstPrompt,
+      }))
+      await debugTitle($, `hook 写入 title=${title}`)
+      // 标题在提交时写入；桌面端会把它当作引擎上报的自动标题采纳。
+      return { ...result, sessionTitle: title }
+    } catch (error) {
+      // 标题是附加能力：提炼或状态写入失败时放行原提交，不影响用户消息进入会话。
+      await debugTitle($, `hook 异常 ${String(error)}`)
+      $.ui.log(`usage-toolbar: 会话标题写入失败 ${String(error)}`, { to: 'debug' })
+      return result
+    }
+  })
+}
+
 function emptyAgent(): AgentTotals {
   return {
     requests: 0,
@@ -1383,6 +1767,10 @@ function registerCollectors(on: On): void {
         await ensureSessionRestored($)
         await update($, rounds, list => [...list, round].slice(-100))
         await update($, totals, current => addRoundTotals(current, round))
+        // 标题刷新在后台进行，不等待模型返回：本轮统计与状态行照常收尾，
+        // 提炼结果由下一次提交消息时的经典钩子写入。
+        const sessionTotals = await read($, totals)
+        scheduleTitleRefresh($, sessionTotals.turns)
         await update($, ticker, () => null)
         await refreshStatus($)
         queueHistorySave($)
@@ -3231,7 +3619,9 @@ export const register: Register = (on, options) => {
   applyRequestWindowConfig(options)
   applyViewConfig(options)
   applyResetConfig(options)
+  applyTitleConfig(options)
   registerCollectors(on)
+  registerTitleHooks(on)
   registerUi(on)
 
   // 宿主测量推送：每轮主循环结束后与配额窗口变化时给出最新上下文与费用。
@@ -3282,6 +3672,9 @@ export const register: Register = (on, options) => {
     }
     if (viewConfigIssue) {
       $.ui.log(`usage-toolbar: ${viewConfigIssue}`, { to: 'debug' })
+    }
+    if (titleConfigIssue) {
+      $.ui.log(`usage-toolbar: ${titleConfigIssue}`, { to: 'debug' })
     }
     void startHistoryLoad($)
     await $.command.register({ name: 'usagebar', description: '打开用量面板' })
