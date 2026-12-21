@@ -5,6 +5,7 @@
   "plugins": [
     {
       "name": "usage-toolbar",
+      "displayName": "Usage Toolbar",
       "source": "./",
       "description": "TPS, session usage, subagent usage and prompt enhancement toolbar for Claude Desktop"
     }
