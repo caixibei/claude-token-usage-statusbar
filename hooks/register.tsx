@@ -200,10 +200,10 @@ const DETAIL_ROW_PX = 16
  */
 const CHART_MIN_PX = 96
 /**
- * 首字耗时柱状图的最小可读高度（像素）。
+ * 首字耗时折线的最小可读高度（像素）。
  *
- * <p>柱状图绘图区 = 高度 − 上边距 21 − 下边距 28；不低于 144px 时绘图区有 95px，
- * 柱顶 11px 读数与左侧 12px 网格标签能分开。它与 {@link CHART_MIN_PX} 一起构成
+ * <p>折线图绘图区 = 高度 − 上边距 17 − 下边距 18；不低于 144px 时绘图区有 109px，
+ * 数据点与左侧 12px 网格标签能分开。它与 {@link CHART_MIN_PX} 一起构成
  * 两张图的“不可再压缩”下限：预算不足时先减少明细条数，不再压缩图。</p>
  */
 const LATENCY_MIN_PX = 144
@@ -370,7 +370,7 @@ function tpsOfRound(round: UsageRound): number {
  * 速度视图的一个读数点。
  *
  * <p>宽面板的点来自模型请求，窄面板与回退路径的点来自轮次；绘图与文案只认这个形状，
- * 两种粒度共用同一套折线、柱状图与块条代码。</p>
+ * 两种粒度共用同一套折线、数据点与块条代码。</p>
  */
 type SpeedPoint = {
   /** 唯一键，用作列表 key；请求为 turnId:index，轮次为 turnId。 */
@@ -685,86 +685,78 @@ function speedChartSvg(
 }
 
 /**
- * 生成首字耗时柱状图 SVG：每根柱对应一个请求（或轮次），柱顶标首字秒数、底部标序号、左侧标秒刻度。
+ * 生成首字耗时折线 SVG：逐请求（或轮次）的秒数折线、数据点与最新值标注。
  *
- * <p>与输出速度柱状图同形不同量：柱高按首字耗时（毫秒）表达、柱色按延迟分档，
- * 纵轴以秒为单位，读者不会把首字耗时误读成输出速度。柱宽按读数个数均分可用宽度，
- * 单根上限 56px；柱顶数值与底部序号在步距不足时按间隔稀疏标注，保证最右侧读数
- * 一定有编号与数值。宽度由调用方按面板可用列数传入，字号不随宽度放大。</p>
+ * <p>与输出速度折线同形不同量：纵轴把首字耗时（毫秒）换算成秒，颜色按延迟分档，
+ * 读者不会把首字耗时误读成输出速度。只连接相邻两个都有样本的点：没有可见文本的
+ * 请求是缺失样本，跨缺口连线会把空白画成正常读数；缺口两侧各自断开，读图时能
+ * 直接看出哪些请求没有首字。最新值标注取最右侧的样本，末尾缺失时向左回退，
+ * 不会把标签挂在没有数据的位置。</p>
  *
  * <p>纵轴满格由调用方传入（红色阈值与窗口峰值取大）：低于红色阈值时三条刻度与
- * 分档色一一对应；出现秒级尖峰时也不会把其余柱子压成一条线。超过满格的柱顶到
- * 绘图区上沿，柱顶读数仍是精确值。没有可见文本的请求（首字耗时为空）画灰色短柱
- * 占位，保留序号位置但不显示数值，说明行会披露样本数。无数据时返回空串。</p>
+ * 分档色一一对应；出现秒级尖峰时也不会把其余读数压平。超过满格的点钳在绘图区
+ * 上沿，最新值标注仍是精确值。有效样本为空时返回空串，由调用方隐藏图块。</p>
  */
-function latencyBarsSvg(
+function latencyChartSvg(
   values: readonly (number | null)[],
   colors: readonly (string | undefined)[],
   fullScaleMs: number,
   width = 560,
-  height = 160,
+  height = 110,
 ): string {
-  if (values.length === 0) return ''
+  if (values.length < 2) return ''
   const left = 36
-  const right = 12
-  // 上边距容纳柱顶 11px 读数，下边距容纳底部 12px 序号。
-  const top = 21
-  const bottom = 28
+  const right = 14
+  // 上边距留给贴顶的最新值标签，下边距容纳底部刻度基线偏移。
+  const top = 17
+  const bottom = 18
   const innerW = width - left - right
   const innerH = height - top - bottom
   const max = Math.max(1, fullScaleMs)
-  const slot = innerW / values.length
-  const barW = Math.max(6, Math.min(56, slot * 0.66))
-  const baseline = top + innerH
-  // 刻度与柱顶读数统一按秒显示：满 10 秒取整，否则保留一位小数；首字耗时是时长，
-  // 与输出速度的 t/s 刻度分开表达，避免两种量共用同一套纵轴语义。
-  const seconds = (ms: number) => {
-    if (ms <= 0) return '0'
-    return ms >= 10000 ? String(Math.round(ms / 1000)) : (ms / 1000).toFixed(1)
-  }
+  const stepX = innerW / (values.length - 1)
+  const xOf = (index: number) => left + index * stepX
+  const yOf = (ms: number) => top + innerH - Math.min(1, Math.max(0, ms) / max) * innerH
   const grid = [0, 0.5, 1]
     .map(ratio => {
-      const gy = baseline - ratio * innerH
-      return `<line x1="${left}" y1="${gy.toFixed(1)}" x2="${width - right}" y2="${gy.toFixed(1)}" stroke="rgba(127,127,127,0.22)" stroke-width="1" stroke-dasharray="3 4"/><text x="${left - 6}" y="${(gy + 5).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="12" fill="${SVG_LABEL_COLOR}">${seconds(max * ratio)}</text>`
+      const gy = top + innerH - ratio * innerH
+      return `<line x1="${left}" y1="${gy.toFixed(1)}" x2="${width - right}" y2="${gy.toFixed(1)}" stroke="rgba(127,127,127,0.22)" stroke-width="1" stroke-dasharray="3 4"/><text x="${left - 6}" y="${(gy + 5).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="12" fill="${SVG_LABEL_COLOR}">${latencySeconds(max * ratio)}</text>`
     })
     .join('')
-  // 柱顶读数与底部序号按步距稀疏标注：样本多、柱距窄时逐根标会互相压住。
-  // 从最右一根向前每隔 stride 根标一次，保证最新读数一定有数值；空样本没有
-  // 柱顶读数，不计入读数宽度估算。
-  const sampleLabels = values
-    .filter((value): value is number => value !== null)
-    .map(value => seconds(value))
-  const labelWidth = Math.max(1, ...sampleLabels.map(label => label.length)) * 6.6 + 2
-  const valueStride = Math.max(1, Math.ceil(labelWidth / slot))
-  // 底部序号按两位数字的实际宽度（约 14px）加间距取 22px，字号放大后仍不互相压住。
-  const indexStride = Math.max(1, Math.ceil(22 / slot))
-  const bars = values
-    .map((value, index) => {
-      const x = left + index * slot + (slot - barW) / 2
-      const centerX = x + barW / 2
-      const fromEnd = values.length - 1 - index
-      const indexText =
-        fromEnd % indexStride === 0
-          ? `<text x="${centerX.toFixed(1)}" y="${(height - 8).toFixed(1)}" text-anchor="middle" font-family="monospace" font-size="12" fill="${SVG_LABEL_COLOR}">${index + 1}</text>`
-          : ''
-      if (value === null) {
-        // 无首字样本：灰色短柱占位，保留序号，避免柱序列左移后与明细行序号错位。
-        const stub = Math.max(2, innerH * 0.02)
-        return `<rect x="${x.toFixed(1)}" y="${(baseline - stub).toFixed(1)}" width="${barW.toFixed(1)}" height="${stub.toFixed(1)}" rx="1" fill="rgba(127,127,127,0.35)"/>${indexText}`
-      }
-      const barHeight = Math.max(1, Math.min(innerH, (Math.max(0, value) / max) * innerH))
-      const y = baseline - barHeight
-      // 柱顶读数在柱顶上方 5px；极矮柱时退到最小高度，避免读数压进网格线。
-      const labelY = Math.max(top + 10, y - 5)
-      const valueText =
-        fromEnd % valueStride === 0
-          ? `<text x="${centerX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" font-family="monospace" font-size="11" fill="${SVG_LABEL_COLOR}">${seconds(value)}</text>`
-          : ''
-      return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${barHeight.toFixed(1)}" rx="2" fill="${colors[index] ?? '#17C964'}"/>${valueText}${indexText}`
+  const points = values.map((value, index) =>
+    value === null
+      ? null
+      : { value, x: xOf(index), y: yOf(value), color: colors[index] ?? '#3B82F6' },
+  )
+  // 逐段连线：两端都有样本才画，缺口处留空。
+  const segments = points
+    .slice(1)
+    .map((point, index) => {
+      const previous = points[index]
+      if (!point || !previous) return ''
+      return `<line x1="${previous.x.toFixed(1)}" y1="${previous.y.toFixed(1)}" x2="${point.x.toFixed(1)}" y2="${point.y.toFixed(1)}" stroke="${point.color}" stroke-width="2.4" stroke-linecap="round"/>`
     })
     .join('')
-
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">${grid}${bars}</svg>`
+  const dots = points
+    .map(point =>
+      point
+        ? `<circle cx="${point.x.toFixed(1)}" cy="${point.y.toFixed(1)}" r="2.5" fill="${point.color}"/>`
+        : '',
+    )
+    .join('')
+  // 最新值取最右侧样本：末尾是缺口时向左回退。
+  let latest: { value: number; x: number; y: number; color: string } | null = null
+  for (let index = points.length - 1; index >= 0; index -= 1) {
+    const point = points[index]
+    if (point) {
+      latest = point
+      break
+    }
+  }
+  if (latest === null) return ''
+  const labelX = Math.min(width - right, latest.x + 8)
+  const labelY = Math.max(top + 12, latest.y - 10)
+  const label = `<text x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="end" font-family="monospace" font-size="13" fill="${latest.color}">${latencySeconds(latest.value)}</text>`
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">${grid}${segments}${dots}${label}</svg>`
 }
 
 /**
@@ -961,9 +953,38 @@ function charsPerTokenNow(): number {
   return charsPerToken ?? DEFAULT_CHARS_PER_TOKEN
 }
 
-/** 延迟（毫秒）对应颜色（首字耗时柱状图使用）：升序阈值左闭右开；无样本不着色。 */
+/** 延迟（毫秒）对应宿主的文本语义色：升序阈值左闭右开；无样本不着色。 */
 function latencyColor(ms: number | null): string | undefined {
   return tierColor(ms, latencyBounds)
+}
+
+/**
+ * 首字耗时图用的 SVG 色值。
+ *
+ * <p>与 {@link latencyColor} 同一套判断阈值，但这里输出十六进制：宿主的 {@code warning}/{@code error}
+ * 是文本语义标记，写进 SVG 的 {@code fill}/{@code stroke} 不合法，浏览器会回退成黑色，
+ * 柱色/线色全部失真。</p>
+ */
+const LATENCY_CHART_COLORS = {
+  teal: '#2C8F87',
+  green: '#3AAC85',
+  yellow: '#F5A524',
+  red: '#E5484D',
+} as const
+
+/** 首字耗时的 SVG 色值：阈值与 {@link latencyColor} 一致，返回可直接用于 SVG 的十六进制。 */
+function latencyChartColor(ms: number | null): string | undefined {
+  if (ms === null) return undefined
+  if (ms < latencyBounds[0]) return LATENCY_CHART_COLORS.teal
+  if (ms < latencyBounds[1]) return LATENCY_CHART_COLORS.green
+  if (ms < latencyBounds[2]) return LATENCY_CHART_COLORS.yellow
+  return LATENCY_CHART_COLORS.red
+}
+
+/** 首字耗时图的秒刻度文本：满 10 秒取整，否则保留一位小数。 */
+function latencySeconds(ms: number): string {
+  if (ms <= 0) return '0'
+  return ms >= 10000 ? String(Math.round(ms / 1000)) : (ms / 1000).toFixed(1)
 }
 
 /**
@@ -2953,7 +2974,7 @@ function registerUi(on: On): void {
       </Box>
     )
 
-    // 速度视图：平均输出速度、档位、峰值/最低/最新、输出速度趋势与首字耗时（TTFT）柱状图，
+    // 速度视图：平均输出速度、档位、峰值/最低/最新、输出速度趋势与首字耗时（TTFT）折线图，
     // 以及按面板宽度铺开的输出速度明细条。
     // 宽面板按模型请求（一轮内的一个 step）展示，窄面板按轮次：请求级能看出同一轮里
     // 各次调用被工具间隙摊平前的真实速度；窄面板没有图表空间，轮级更易读。
@@ -3060,9 +3081,9 @@ function registerUi(on: On): void {
       const trendDesc = useRequests
         ? `仅主会话请求；纵轴满格 ${barFullScaleTps} t/s`
         : `纵轴满格 ${barFullScaleTps} t/s，末端标注最新读数`
-      // 首字图说明：柱高是时长（秒）而不是速度；样本数披露有多少请求有可见首块，
-      // 样本不足时读者能直接看出灰色占位柱的来由。
-      const latencyDesc = `柱高为首字耗时（秒），颜色按延迟分档；样本 ${latencySamples}/${points.length}`
+      // 首字图说明：纵轴是时长（秒）而不是速度；满格值写明，读者不用猜刻度上限；
+      // 样本数披露有多少请求有可见首块，缺口代表无文本请求。
+      const latencyDesc = `纵轴满格 ${latencySeconds(latencyFullScaleMs)} 秒；颜色按延迟分档；样本 ${latencySamples}/${points.length}`
       // 明细说明中的“显示最近 N 条（共 M 条）”只在截断时出现。预算按含该说明的最长
       // 形态预留行数，避免“截断 → 说明变长 → 再截断”的循环依赖。
       const listDescMax = `条长按满格 ${barFullScaleTps} t/s，末格按比例填充；显示最近 ${points.length} 条（共 ${points.length} 条）`
@@ -3108,7 +3129,7 @@ function registerUi(on: On): void {
       // 首字耗时图使用独立的秒级满格（红色阈值与窗口峰值取大），不参与本基准。
       const barFullScale = barFullScaleTps
       // 两张图共用一份预算：保底下限之外的高度全部归图；上限防止超高面板把折线拉成
-      // 陡壁、把首字柱拉成细条。宿主行高估算偏差可能让两图合计略高于真实空间，此时
+      // 陡壁、把首字折线拉成竖线。宿主行高估算偏差可能让两图合计略高于真实空间，此时
       // 最坏结果是面板轻微滚动，不会再压到刻度互压。
       const chartSpacePx = showsCharts
         ? hasRowBudget
@@ -3131,16 +3152,16 @@ function registerUi(on: On): void {
               chartHeight,
             )
           : ''
-      // 宽面板首字耗时柱状图：与折线图共用同一份高度预算；柱高按首字秒数、柱色按
-      // 延迟分档，与速度的满格刻度无关，两种量不在同一张图里共用纵轴比例。
-      // 无样本的请求画灰色短柱占位，序号仍与下方明细行对齐。
+      // 宽面板首字耗时折线图：与速度折线共用同一份高度预算；纵轴按首字秒数、折线
+      // 逐点按延迟分档，与速度的满格刻度无关，两种量不在同一张图里共用纵轴比例。
+      // 缺失样本在折线上断开，不跨缺口连线；没有有效样本时不画图块。
       const latencyHeight = showsCharts
         ? Math.min(460, Math.max(LATENCY_MIN_PX, Math.round(svgTotal * 0.6)))
         : 0
-      const latencyColors = ttftPoints.map(value => latencyColor(value))
+      const latencyColors = ttftPoints.map(value => latencyChartColor(value))
       const latencySvg =
-        showsCharts && latencyHeight > 0
-          ? latencyBarsSvg(ttftPoints, latencyColors, latencyFullScaleMs, chartWidth, latencyHeight)
+        showsCharts && latencyHeight > 0 && latencySamples > 0
+          ? latencyChartSvg(ttftPoints, latencyColors, latencyFullScaleMs, chartWidth, latencyHeight)
           : ''
       // 窄面板块条：序号 2 列 + 两个间距 + 数值列，其余列给条；按同样的列宽系数换算并
       // 向下取整，与图表宽度同一口径。数值列按本轮读数的实际字符数取 4–6 列：常规
@@ -3194,8 +3215,8 @@ function registerUi(on: On): void {
           ) : (
             <Box flexDirection="column" gap={1}>
               {latencySvg !== '' && SvgTag !== null && (
-                // 宽面板第二张图：每根柱对应一个请求，柱顶标首字秒数、底部标读数序号、
-                // 左侧标秒刻度；纵轴与上方速度折线互不共用，读图时不会把两种量混在一起。
+                // 宽面板第二张图：逐请求的首字耗时折线，缺口代表该请求没有可见文本；
+                // 纵轴与上方速度折线互不共用，读图时不会把两种量混在一起。
                 <Box flexDirection="column" gap={1}>
                   <Box flexDirection="column">
                     <Text size="caption" weight="bold">首字耗时（TTFT）</Text>
@@ -3203,7 +3224,7 @@ function registerUi(on: On): void {
                   </Box>
                   <SvgTag
                     source={latencySvg}
-                    alt={`最近 ${points.length} ${granularity}首字耗时（TTFT），样本 ${latencySamples} 个`}
+                    alt={`最近 ${points.length} ${granularity}首字耗时（TTFT）折线，样本 ${latencySamples} 个`}
                     width={chartWidth}
                     height={latencyHeight}
                   />
