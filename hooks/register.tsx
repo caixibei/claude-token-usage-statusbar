@@ -637,8 +637,14 @@ type LineChartPoint = {
  * 从最右侧样本向左隔点标注，保证相邻标签不互相压住；最新样本由末端大号标签承担，
  * 不再重复小标签。</p>
  *
- * <p>缺失样本（null）把折线切成多段：面积、柔光、折线与流动高光都按连续段分别绘制，
- * 不跨缺口连线，读图时缺口就是缺口。有效点少于 2 个时返回空串，由调用方决定降级。</p>
+ * <p>流动高光按段独立播放：白色短划线在每段上循环，周期由调用方传入的
+ * {@code flowDuration} 按该段数值决定。速度图读数值越大流得越快（越快越短），
+ * 首字图读数值越大流得越慢（耗时越长越慢），流速与颜色表达同一个量。</p>
+ *
+ * <p>缺失样本（null）把折线切成多段：面积、柔光、流动高光与实线折线都按连续段
+ * 分别绘制；缺口两侧的有效样本用灰色虚线相连，虚线表示插值、不是实测值。每个缺失
+ * 请求同时画一块与点距等宽的淡灰竖带，标明缺口属于哪个请求、也不代表任何数值。
+ * 有效点少于 2 个时返回空串，由调用方决定降级。</p>
  *
  * <p>纵轴上限取调用方传入的满格刻度，不随本组峰值上浮：同一读数在折线、指标行
  * 与明细块条中占据同一比例，跨轮次、跨会话可比。峰值超过满格时数据点钳在绘图区
@@ -651,6 +657,7 @@ function lineChartSvg(
   values: readonly (number | null)[],
   colors: readonly (string | undefined)[],
   fullScale: number,
+  flowDuration: (value: number) => number,
   formatGrid: (value: number) => string,
   formatValue: (value: number) => string,
   width: number,
@@ -694,6 +701,18 @@ function lineChartSvg(
       return `<line x1="${left}" y1="${gy.toFixed(1)}" x2="${width - right}" y2="${gy.toFixed(1)}" stroke="rgba(127,127,127,0.22)" stroke-width="1" stroke-dasharray="3 4"/><text x="${left - 6}" y="${(gy + 5).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="12" fill="${SVG_LABEL_COLOR}">${formatGrid(max * ratio)}</text>`
     })
     .join('')
+  // 无样本标记：每个缺失请求画一块与点距等宽的淡灰竖带，把「断开的空白」显式标成
+  // 「没有首字」，而不是看起来像渲染缺失。先于网格绘制，虚线仍压在灰块之上。
+  const gapBands = points
+    .map((point, index) => {
+      if (point) return ''
+      const center = xOf(index)
+      const start = Math.max(left, center - stepX / 2)
+      const end = Math.min(width - right, center + stepX / 2)
+      if (end <= start) return ''
+      return `<rect x="${start.toFixed(1)}" y="${top}" width="${(end - start).toFixed(1)}" height="${innerH.toFixed(1)}" fill="rgba(127,127,127,0.16)"/>`
+    })
+    .join('')
   // 只有含 2 个以上点的连续段才画面积、折线与高光；孤立样本由圆点与最新值标注表达。
   const lineRuns = runs.filter(item => item.length >= 2)
   // 面积逐段分区：每段从基线沿两点连成的梯形，填右端点的档位色，跨阈值时在点处换色。
@@ -722,6 +741,18 @@ function lineChartSvg(
         .join(''),
     )
     .join('')
+  // 缺口连线：相邻两个有效样本之间隔着缺失样本时，用灰色虚线把两点接上。
+  // 虚线明确表示这段是插值、不是实测；灰色块仍保留，标出缺口属于哪个请求。
+  const flatPoints: LineChartPoint[] = []
+  for (const item of runs) flatPoints.push(...item)
+  const gapLinks = flatPoints
+    .slice(1)
+    .map((point, index) => {
+      const previous = flatPoints[index]
+      if (!previous || point.x - previous.x <= stepX * 1.5) return ''
+      return `<line x1="${previous.x.toFixed(1)}" y1="${previous.y.toFixed(1)}" x2="${point.x.toFixed(1)}" y2="${point.y.toFixed(1)}" stroke="#878787" stroke-width="2" stroke-dasharray="5 4" stroke-linecap="round"/>`
+    })
+    .join('')
   // 柔光：同一条折线加粗、低透明度铺底，兼容不支持 filter 的宿主。
   const glowLines = lineRuns
     .map(item =>
@@ -735,12 +766,25 @@ function lineChartSvg(
         .join(''),
     )
     .join('')
-  // 流动高光：白色短划线沿每段折线循环，SMIL 在 SVG 内自行播放，宿主无需逐帧重绘。
+  // 流动高光按「段」独立播放：每段一条白色短划线，dur 由调用方按该段的档位给出。
+// 速度图越快流得越快、首字图耗时越高流得越慢，颜色与流速表达同一个量。
   const pulses = lineRuns
-    .map(item => {
-      const coords = item.map(point => `${point.x.toFixed(1)},${point.y.toFixed(1)}`)
-      return `<polyline points="${coords.join(' ')}" fill="none" stroke="rgba(255,255,255,0.88)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="12 122"><animate attributeName="stroke-dashoffset" from="0" to="-134" dur="2.8s" repeatCount="indefinite"/></polyline>`
-    })
+    .map(item =>
+      item
+        .slice(1)
+        .map((point, index) => {
+          const previous = item[index]
+          if (!previous) return ''
+          const length = Math.hypot(point.x - previous.x, point.y - previous.y)
+          if (length < 4) return ''
+          // 短划长度随段长缩放，间隔取段长本身：任一时刻只有一小段高光在流。
+          const dash = Math.max(6, Math.min(18, length * 0.35))
+          const travel = dash + length
+          const duration = flowDuration(point.value)
+          return `<line x1="${previous.x.toFixed(1)}" y1="${previous.y.toFixed(1)}" x2="${point.x.toFixed(1)}" y2="${point.y.toFixed(1)}" stroke="rgba(255,255,255,0.88)" stroke-width="2" stroke-linecap="round" stroke-dasharray="${dash.toFixed(1)} ${length.toFixed(1)}"><animate attributeName="stroke-dashoffset" from="0" to="${(-travel).toFixed(1)}" dur="${duration.toFixed(2)}s" repeatCount="indefinite"/></line>`
+        })
+        .join(''),
+    )
     .join('')
   const dots = points
     .map(point =>
@@ -781,7 +825,35 @@ function lineChartSvg(
     .join('')
   const lastColor = colorAt(last.index)
   const labelX = Math.min(width - right, last.x + 8)
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">${grid}${areas}<g opacity="0.16">${glowLines}</g>${segments}${pulses}${dots}${pointLabels}<circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="4" fill="${lastColor}" stroke="${hexToRgba(lastColor, 0.3)}" stroke-width="5"/><text x="${labelX.toFixed(1)}" y="${(last.y - 10).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="13" fill="${lastColor}">${formatValue(last.value)}</text></svg>`
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">${gapBands}${grid}${areas}<g opacity="0.16">${glowLines}</g>${segments}${pulses}${gapLinks}${dots}${pointLabels}<circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="4" fill="${lastColor}" stroke="${hexToRgba(lastColor, 0.3)}" stroke-width="5"/><text x="${labelX.toFixed(1)}" y="${(last.y - 10).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="13" fill="${lastColor}">${formatValue(last.value)}</text></svg>`
+}
+
+/**
+ * 输出速度图的流动周期（秒）：按「速度 / 满格刻度」取 5 档，越快周期越短。
+ *
+ * <p>阈值与 {@link BAR_RATIO_TIERS} 同源：颜色快慢与高光流速表达同一个量，
+ * 读者不用额外看图例就能感到「这一段更快」。</p>
+ */
+function speedFlowDuration(value: number, fullScale: number): number {
+  const ratio = fullScale > 0 ? Math.max(0, Math.min(1, value / fullScale)) : 0
+  if (ratio < 0.1) return 3.2
+  if (ratio < 0.25) return 2.6
+  if (ratio < 0.45) return 2
+  if (ratio < 0.7) return 1.5
+  return 1
+}
+
+/**
+ * 首字耗时图的流动周期（秒）：耗时越长周期越长（流得越慢）。
+ *
+ * <p>阈值沿用 userConfig 的 2/4/8 秒，与首字图颜色分档同源；红色慢档最长 3 秒，
+ * 青色快档最短 1 秒。</p>
+ */
+function latencyFlowDuration(ms: number): number {
+  if (ms < latencyBounds[0]) return 1
+  if (ms < latencyBounds[1]) return 1.5
+  if (ms < latencyBounds[2]) return 2.2
+  return 3
 }
 
 /**
@@ -802,6 +874,7 @@ function speedChartSvg(
     points,
     colors,
     fullScale,
+    value => speedFlowDuration(value, fullScale),
     value => String(Math.round(value)),
     value => value.toFixed(1),
     width,
@@ -827,6 +900,7 @@ function latencyChartSvg(
     values,
     colors,
     fullScaleMs,
+    latencyFlowDuration,
     latencySeconds,
     latencySeconds,
     width,
