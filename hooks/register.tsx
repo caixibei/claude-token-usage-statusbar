@@ -613,6 +613,9 @@ function contextBarSvg(percent: number, fill: string): string {
 /** 图表刻度与柱顶数值的中性灰：比旧的 #8A8F98 更深，保证 9px 小字在浅色底上可读，深色底仍可分辨。 */
 const SVG_LABEL_COLOR = '#5F6775'
 
+/** 缺口插值虚线与流星经过缺口时的光晕共用这一灰色：同一语义「这段没有实测值」。 */
+const GAP_LINK_COLOR = '#878787'
+
 /** 折线图上的一个有效读数点；缺口不生成点，折线在缺口处断开。 */
 type LineChartPoint = {
   value: number
@@ -629,17 +632,83 @@ type MeteorLayer = {
 }
 
 /**
- * 一个连续段上的流星：整段路径、长度、跑完一轮的周期，以及光晕颜色的关键帧。
+ * 流星轨迹：整条折线（含缺口跨段）的路径、总长度、跑完一圈的周期，以及光晕颜色的关键帧。
  *
- * <p>{@code colors} 记录「流到该段时用哪个档位色」：{@code at} 是该段起点在整段
- * 路径上的长度占比（0–1），与亮头位置同步。光晕随流星所经档位渐变，经过跨档点
+ * <p>{@code colors} 记录「流到该段时用哪个档位色」：{@code at} 是该段起点在整条
+ * 轨迹上的长度占比（0–1），与亮头位置同步。光晕随流星所经档位渐变，经过跨档点
  * 时颜色换成折线在该点的档位色，不会出现一颗绿流星飘在黄色折线上。</p>
  */
-type MeteorRun = {
+type MeteorTrack = {
   coords: string
-  runLength: number
+  trackLength: number
   duration: number
   colors: ReadonlyArray<{ readonly at: number; readonly color: string }>
+}
+
+/**
+ * 把全部有效样本连成一条流星轨迹：整张图只有这一颗流星，缺口段也连在轨迹上。
+ *
+ * <p>轨迹长度等于逐点折线（含缺口跨段）的总长；周期按各分段的 {@code flowDuration}
+ * 长度加权平均后再夹在 10–15 秒，保证整张图一圈十几秒走完，不随样本数、断裂段数
+ * 变慢。缺失样本越多缺口越宽，流星沿灰色插值虚线滑过该段的时间也越长，但整圈周期
+ * 始终落在区间内。</p>
+ *
+ * <p>{@code colors} 记录「流到该段时用哪个颜色」：{@code at} 是该段起点在整条
+ * 轨迹上的长度占比（0–1），与亮头位置同步；经过跨档点时颜色换成折线在该点的档位色，
+ * 经过缺口跨段时换成与插值虚线同色的灰——光晕颜色始终指向脚下那段线条代表什么。
+ * 相邻同色合并，末端补一个同色关键帧到 1，离散切换才不会把最后一段拉成渐变。</p>
+ *
+ * @param points 全部有效样本，按时间顺序排列，已含横跨缺口的相邻点
+ * @param colorAt 取指定样本的档位色
+ * @param flowDuration 取指定样本在一圈中的基准周期（秒）
+ * @param gapThreshold 相邻点横向间距超过该像素值即视为跨缺口，与灰色插值虚线同一判定
+ * @return 轨迹；样本不足或总长过短时返回 {@code null}，只留折线与圆点
+ */
+function buildMeteorTrack(
+  points: readonly LineChartPoint[],
+  colorAt: (index: number) => string,
+  flowDuration: (value: number) => number,
+  gapThreshold: number,
+): MeteorTrack | null {
+  const lengths: number[] = []
+  let trackLength = 0
+  let weightedDuration = 0
+  for (let index = 1; index < points.length; index += 1) {
+    const previous = points[index - 1]
+    const point = points[index]
+    if (!previous || !point) continue
+    const length = Math.hypot(point.x - previous.x, point.y - previous.y)
+    lengths.push(length)
+    trackLength += length
+    weightedDuration += flowDuration(point.value) * length
+  }
+  // 总长不足 4px 时流星会挤成一点，只保留折线与圆点，不画看不清的光。
+  if (points.length < 2 || trackLength < 4) return null
+  // 光晕关键帧：每段起点记录该段的颜色，相邻同色合并；跨缺口段用灰色，与灰色插值
+  // 虚线同色，光晕在缺口处不再是某个档位的颜色，而是「这段没有实测值」的灰。末端
+  // 必须补到 1，否则 SMIL 会把整组 keyTimes 判为非法而丢弃，颜色退化成静态色。
+  const colors: { at: number; color: string }[] = []
+  let travelled = 0
+  for (let index = 1; index < points.length; index += 1) {
+    const previous = points[index - 1]
+    const point = points[index]
+    if (!previous || !point) continue
+    const color = point.x - previous.x > gapThreshold ? GAP_LINK_COLOR : colorAt(point.index)
+    if (colors[colors.length - 1]?.color !== color) {
+      colors.push({ at: travelled / trackLength, color })
+    }
+    travelled += lengths[index - 1] ?? 0
+  }
+  // 末端补一个同色关键帧到 1：颜色按 discrete 切换，最后一段必须显式延续到段尾；
+  // 若把跨档点直接拉到 1，颜色会在整段里渐变，与流星所经的档位对不上。
+  const lastStop = colors[colors.length - 1]
+  if (lastStop && lastStop.at < 1) colors.push({ at: 1, color: lastStop.color })
+  return {
+    coords: points.map(point => `${point.x.toFixed(1)},${point.y.toFixed(1)}`).join(' '),
+    trackLength,
+    duration: Math.min(15, Math.max(10, weightedDuration / trackLength)),
+    colors,
+  }
 }
 
 /**
@@ -660,17 +729,21 @@ type MeteorRun = {
  * 不再重复小标签。</p>
  *
  * <p>流动高光是流星形状：档位色光晕经一层高斯模糊铺开，中间是一个 7px 的白色亮头，
- * 后面跟三条逐级变淡的拖尾；每一层同速从段首跑到段尾后循环反复，任一时刻只有一颗。
- * 光晕颜色按流星所经档位切换，在跨档点与折线同步换色；模糊只加在每个连续段的
- * 两层滤镜组上，不逐层建滤镜。滤镜外还保留两层同色描边，宿主丢弃滤镜时退化为色晕。</p>
+ * 后面跟三条逐级变淡的拖尾。整张图只有一颗流星，沿全部有效样本组成的折线从首点跑到
+ * 尾点再循环，缺口段沿灰色插值虚线滑过，断裂再多也不会同时亮起多颗。光晕颜色按流星
+ * 所经档位切换，在跨档点与折线同步换色；滑过缺口跨段时换成与插值虚线同色的灰，不冒充
+ * 任何档位的读数。模糊只加在整条轨迹的一层滤镜组上，不逐层建滤镜。滤镜外还保留两层
+ * 同色描边，宿主丢弃滤镜时退化为色晕。</p>
  *
- * <p>周期由调用方传入的 {@code flowDuration} 按段内各分段的长度加权平均——
- * 速度图读数值越大流得越快，首字图读数值越大流得越慢。</p>
+ * <p>周期由调用方传入的 {@code flowDuration} 按各分段长度加权平均，再夹在 10–15 秒：
+ * 整张图固定一圈十几秒走完，与样本数、断裂段数无关——速度图读数值越大一圈越短，
+ * 首字图读数值越大一圈越长。</p>
  *
- * <p>缺失样本（null）把折线切成多段：面积、柔光、流动高光与实线折线都按连续段
- * 分别绘制；缺口两侧的有效样本用灰色虚线相连，虚线表示插值、不是实测值。每个缺失
- * 请求同时画一块与点距等宽的淡灰竖带，标明缺口属于哪个请求、也不代表任何数值。
- * 有效点少于 2 个时返回空串，由调用方决定降级。</p>
+ * <p>缺失样本（null）把折线切成多段：面积、柔光与实线折线按连续段分别绘制，流动
+ * 高光则贯穿全部有效样本；缺口两侧的有效样本用灰色虚线相连，虚线表示插值、不是实测值。
+ * 缺口下方的面积与相邻分段同形同高，只是换成灰色——面积层里缺口就是「同一块面积换了
+ * 颜色」，不用竖矩形盖住整列，也不代表任何耗时值。有效点少于 2 个时返回空串，由调用方
+ * 决定降级。</p>
  *
  * <p>纵轴上限取调用方传入的满格刻度，不随本组峰值上浮：同一读数在折线、指标行
  * 与明细块条中占据同一比例，跨轮次、跨会话可比。峰值超过满格时数据点钳在绘图区
@@ -727,18 +800,6 @@ function lineChartSvg(
       return `<line x1="${left}" y1="${gy.toFixed(1)}" x2="${width - right}" y2="${gy.toFixed(1)}" stroke="rgba(127,127,127,0.22)" stroke-width="1" stroke-dasharray="3 4"/><text x="${left - 6}" y="${(gy + 5).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="12" fill="${SVG_LABEL_COLOR}">${formatGrid(max * ratio)}</text>`
     })
     .join('')
-  // 无样本标记：每个缺失请求画一块与点距等宽的淡灰竖带，把「断开的空白」显式标成
-  // 「没有首字」，而不是看起来像渲染缺失。先于网格绘制，虚线仍压在灰块之上。
-  const gapBands = points
-    .map((point, index) => {
-      if (point) return ''
-      const center = xOf(index)
-      const start = Math.max(left, center - stepX / 2)
-      const end = Math.min(width - right, center + stepX / 2)
-      if (end <= start) return ''
-      return `<rect x="${start.toFixed(1)}" y="${top}" width="${(end - start).toFixed(1)}" height="${innerH.toFixed(1)}" fill="rgba(127,127,127,0.16)"/>`
-    })
-    .join('')
   // 只有含 2 个以上点的连续段才画面积、折线与高光；孤立样本由圆点与最新值标注表达。
   const lineRuns = runs.filter(item => item.length >= 2)
   // 面积逐段分区：每段从基线沿两点连成的梯形，填右端点的档位色，跨阈值时在点处换色。
@@ -768,7 +829,7 @@ function lineChartSvg(
     )
     .join('')
   // 缺口连线：相邻两个有效样本之间隔着缺失样本时，用灰色虚线把两点接上。
-  // 虚线明确表示这段是插值、不是实测；灰色块仍保留，标出缺口属于哪个请求。
+  // 虚线明确表示这段是插值、不是实测。
   const flatPoints: LineChartPoint[] = []
   for (const item of runs) flatPoints.push(...item)
   const gapLinks = flatPoints
@@ -776,7 +837,18 @@ function lineChartSvg(
     .map((point, index) => {
       const previous = flatPoints[index]
       if (!previous || point.x - previous.x <= stepX * 1.5) return ''
-      return `<line x1="${previous.x.toFixed(1)}" y1="${previous.y.toFixed(1)}" x2="${point.x.toFixed(1)}" y2="${point.y.toFixed(1)}" stroke="#878787" stroke-width="2" stroke-dasharray="5 4" stroke-linecap="round"/>`
+      return `<line x1="${previous.x.toFixed(1)}" y1="${previous.y.toFixed(1)}" x2="${point.x.toFixed(1)}" y2="${point.y.toFixed(1)}" stroke="${GAP_LINK_COLOR}" stroke-width="2" stroke-dasharray="5 4" stroke-linecap="round"/>`
+    })
+    .join('')
+  // 缺口面积：缺口两侧的相邻有效样本用灰色梯形连到基线，几何与彩色面积完全一致，
+  // 只把颜色换成灰——面积层里缺口就是「同一块面积换了颜色」，顶边与灰色插值虚线重合，
+  // 不再用竖矩形盖住整列，缺口与相邻分段的高度关系一眼可比。
+  const gapAreas = flatPoints
+    .slice(1)
+    .map((point, index) => {
+      const previous = flatPoints[index]
+      if (!previous || point.x - previous.x <= stepX * 1.5) return ''
+      return `<path d="M${previous.x.toFixed(1)},${baseline} L${previous.x.toFixed(1)},${previous.y.toFixed(1)} L${point.x.toFixed(1)},${point.y.toFixed(1)} L${point.x.toFixed(1)},${baseline} Z" fill="${hexToRgba(GAP_LINK_COLOR, 0.16)}"/>`
     })
     .join('')
   // 柔光：同一条折线加粗、低透明度铺底，兼容不支持 filter 的宿主。
@@ -792,62 +864,20 @@ function lineChartSvg(
         .join(''),
     )
     .join('')
-  // 流动高光：每个连续段只有一颗流星，从段首跑到段尾后循环反复；间隔取整段长度，
-  // 保证任一时刻只有一颗在流。周期取段内各分段的长度加权平均：同一段里跨档时用
-  // 整段的平均节奏，不再一段上同时亮起多颗。
-  const meteorRuns: MeteorRun[] = []
-  for (const item of lineRuns) {
-    const lengths: number[] = []
-    let runLength = 0
-    let weightedDuration = 0
-    for (let index = 1; index < item.length; index += 1) {
-      const previous = item[index - 1]
-      const point = item[index]
-      if (!previous || !point) {
-        lengths.push(0)
-        continue
-      }
-      const length = Math.hypot(point.x - previous.x, point.y - previous.y)
-      lengths.push(length)
-      runLength += length
-      weightedDuration += flowDuration(point.value) * length
-    }
-    const first = item[0]
-    // 段短于 4px 时流星会挤成一点，只保留折线与圆点，不画看不清的光。
-    if (!first || item.length < 2 || runLength < 4) continue
-    // 光晕关键帧：每段起点记录该段（右端点）的档位色，相邻同色合并；末端必须补到 1，
-    // 否则 SMIL 会把整组 keyTimes 判为非法而丢弃，颜色退化成静态色。
-    const colors: { at: number; color: string }[] = []
-    let travelled = 0
-    for (let index = 1; index < item.length; index += 1) {
-      const point = item[index]
-      if (!point) continue
-      const color = colorAt(point.index)
-      if (colors[colors.length - 1]?.color !== color) {
-        colors.push({ at: travelled / runLength, color })
-      }
-      travelled += lengths[index - 1] ?? 0
-    }
-    // 末端补一个同色关键帧到 1：颜色按 discrete 切换，最后一段必须显式延续到段尾；
-    // 若把跨档点直接拉到 1，颜色会在整段里渐变，与流星所经的档位对不上。
-    const lastStop = colors[colors.length - 1]
-    if (lastStop && lastStop.at < 1) colors.push({ at: 1, color: lastStop.color })
-    meteorRuns.push({
-      coords: item.map(point => `${point.x.toFixed(1)},${point.y.toFixed(1)}`).join(' '),
-      runLength,
-      duration: weightedDuration / runLength,
-      colors,
-    })
-  }
-  // 亮头长 7px；同一颗流星的各层只靠偏移错开头长、速度相同，跑完「短划 + 整段」正好循环。
+  // 流动高光只画一颗：轨迹由全部有效样本连成（缺口段也在轨迹上），整张图任一时刻
+  // 只有一个光点，断裂再多也不会同时亮起多颗；缺口处流星沿灰色插值虚线滑过，光晕
+  // 同步换成同一种灰，不冒充任何档位的读数。
+  const meteorTrack = buildMeteorTrack(flatPoints, colorAt, flowDuration, stepX * 1.5)
+  const meteorTracks: MeteorTrack[] = meteorTrack ? [meteorTrack] : []
+  // 亮头长 7px；同一颗流星的各层只靠偏移错开头长、速度相同，跑完「短划 + 整条轨迹」正好循环。
   // 光晕颜色走 stroke 关键帧：SMIL 按路径进度插值，流星跨档时颜色按所经档位切换；
   // 透明度放在 stroke-opacity，避免被 stroke 动画重置成不透明。
   const headDash = 7
-  const meteorLine = (run: MeteorRun, layer: MeteorLayer, stroke: string, tinted = false) => {
-    const tint = tinted && new Set(run.colors.map(stop => stop.color)).size >= 2
-      ? `<animate attributeName="stroke" values="${run.colors.map(stop => stop.color).join(';')}" keyTimes="${run.colors.map(stop => stop.at.toFixed(4)).join(';')}" calcMode="discrete" dur="${run.duration.toFixed(2)}s" repeatCount="indefinite"/>`
+  const meteorLine = (track: MeteorTrack, layer: MeteorLayer, stroke: string, tinted = false) => {
+    const tint = tinted && new Set(track.colors.map(stop => stop.color)).size >= 2
+      ? `<animate attributeName="stroke" values="${track.colors.map(stop => stop.color).join(';')}" keyTimes="${track.colors.map(stop => stop.at.toFixed(4)).join(';')}" calcMode="discrete" dur="${track.duration.toFixed(2)}s" repeatCount="indefinite"/>`
       : ''
-    return `<polyline points="${run.coords}" fill="none" stroke="${stroke}" stroke-opacity="${layer.opacity}" stroke-width="${layer.width}" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="${headDash} ${run.runLength.toFixed(1)}">${tint}<animate attributeName="stroke-dashoffset" from="${layer.offset}" to="${(layer.offset - headDash - run.runLength).toFixed(1)}" dur="${run.duration.toFixed(2)}s" repeatCount="indefinite"/></polyline>`
+    return `<polyline points="${track.coords}" fill="none" stroke="${stroke}" stroke-opacity="${layer.opacity}" stroke-width="${layer.width}" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="${headDash} ${track.trackLength.toFixed(1)}">${tint}<animate attributeName="stroke-dashoffset" from="${layer.offset}" to="${(layer.offset - headDash - track.trackLength).toFixed(1)}" dur="${track.duration.toFixed(2)}s" repeatCount="indefinite"/></polyline>`
   }
   // 光晕四层：线宽从 20px 收到 7px、不透明度先升后降，同一层滤镜把四个档糊成连续的光。
   // 亮头与拖尾用白色：有色光晕开道，亮头才有「发光点」的观感；拖尾逐级变淡收出彗星尾。
@@ -866,18 +896,18 @@ function lineChartSvg(
     { offset: headDash * 3, width: 2.2, opacity: 0.16 },
     { offset: headDash * 4, width: 1.9, opacity: 0.08 },
   ]
-  // 每个连续段一层滤镜组：逐层建滤镜会让每个动画层各占一张离屏画布，多段时开销翻倍。
+  // 整条轨迹共用一层滤镜组：逐层建滤镜会让每个动画层各占一张离屏画布，开销翻倍。
   // 滤镜外再补两层不模糊的同色描边：宿主若丢弃 filter，画面退化成语义相同的色晕。
-  const pulseGlow = meteorRuns
-    .map(run => {
-      const glow = (layer: MeteorLayer) => meteorLine(run, layer, run.colors[0]?.color ?? '#3AAC85', true)
+  const pulseGlow = meteorTracks
+    .map(track => {
+      const glow = (layer: MeteorLayer) => meteorLine(track, layer, track.colors[0]?.color ?? '#3AAC85', true)
       const halo = `<g filter="url(#utbGlow)">${glowLayers.map(glow).join('')}</g>`
       return `${halo}${glow({ offset: 0, width: 12, opacity: 0.16 })}${glow({ offset: headDash, width: 9, opacity: 0.1 })}`
     })
     .join('')
-  const pulseCore = meteorRuns
-    .map(run => {
-      const white = (layer: MeteorLayer) => meteorLine(run, layer, '#FFFFFF')
+  const pulseCore = meteorTracks
+    .map(track => {
+      const white = (layer: MeteorLayer) => meteorLine(track, layer, '#FFFFFF')
       return `${coreLayers.map(white).join('')}<g filter="url(#utbTail)">${tailLayers.map(white).join('')}</g>`
     })
     .join('')
@@ -920,15 +950,15 @@ function lineChartSvg(
     .join('')
   const lastColor = colorAt(last.index)
   const labelX = Math.min(width - right, last.x + 8)
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}"><defs><filter id="utbGlow" x="-25%" y="-25%" width="150%" height="150%" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="3.2"/></filter><filter id="utbTail" x="-20%" y="-20%" width="140%" height="140%" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="1.4"/></filter></defs>${gapBands}${grid}${areas}<g opacity="0.16">${glowLines}</g>${pulseGlow}${segments}${pulseCore}${gapLinks}${dots}${pointLabels}<circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="4" fill="${lastColor}" stroke="${hexToRgba(lastColor, 0.3)}" stroke-width="5"/><text x="${labelX.toFixed(1)}" y="${(last.y - 10).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="13" fill="${lastColor}">${formatValue(last.value)}</text></svg>`
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}"><defs><filter id="utbGlow" x="-25%" y="-25%" width="150%" height="150%" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="3.2"/></filter><filter id="utbTail" x="-20%" y="-20%" width="140%" height="140%" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="1.4"/></filter></defs>${grid}${areas}${gapAreas}<g opacity="0.16">${glowLines}</g>${pulseGlow}${segments}${pulseCore}${gapLinks}${dots}${pointLabels}<circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="4" fill="${lastColor}" stroke="${hexToRgba(lastColor, 0.3)}" stroke-width="5"/><text x="${labelX.toFixed(1)}" y="${(last.y - 10).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="13" fill="${lastColor}">${formatValue(last.value)}</text></svg>`
 }
 
 /**
  * 输出速度图的流动周期（秒）：按「速度 / 满格刻度」取 5 档，越快周期越短。
  *
  * <p>阈值与 {@link BAR_RATIO_TIERS} 同源：颜色快慢与高光流速表达同一个量。
- * 周期约 12–18 秒、中档 15 秒：一颗流星跑完一整条约 15 秒，快档 12 秒、慢档 18 秒，
- * 既看得清轨迹，也保留「这一段更快」的差别。</p>
+ * 返回的是整条轨迹周期的加权基准（12–18 秒），由 {@link buildMeteorTrack} 按各分段
+ * 长度加权平均后夹在 10–15 秒：速度越高整圈越短，但整张图始终一圈十几秒走完。</p>
  */
 function speedFlowDuration(value: number, fullScale: number): number {
   const ratio = fullScale > 0 ? Math.max(0, Math.min(1, value / fullScale)) : 0
@@ -942,8 +972,9 @@ function speedFlowDuration(value: number, fullScale: number): number {
 /**
  * 首字耗时图的流动周期（秒）：耗时越长周期越长（流得越慢）。
  *
- * <p>阈值沿用 userConfig 的四档秒数，与首字图颜色分档同源；五档周期从 12 秒
- * 递增到 18 秒，中档 15 秒，与速度图共用同一个约 15 秒的节奏。</p>
+ * <p>阈值沿用 userConfig 的四档秒数，与首字图颜色分档同源；五档基准从 12 秒递增到
+ * 18 秒，由 {@link buildMeteorTrack} 加权平均后夹在 10–15 秒：耗时越长整圈越慢，
+ * 但整张图始终一圈十几秒走完，与样本数、断裂段数无关。</p>
  */
 function latencyFlowDuration(ms: number): number {
   if (ms < latencyBounds[0]) return 12
