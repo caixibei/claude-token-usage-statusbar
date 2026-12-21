@@ -476,10 +476,11 @@ function tpsLabel(tps: number | null): string {
 }
 
 /**
- * 全图统一的分档色板：红=差、黄=偏慢、绿=良好、青=最佳。
+ * 首字耗时图的分档色板：红=差、黄=偏慢、绿=良好、青=最佳。
  *
  * <p>宿主的文本语义色（{@code warning}/{@code error}）不能写进 SVG 的 fill/stroke，
- * 这里存十六进制；速度图与首字图都只从这里取色，保证两套分档的色相完全一致。</p>
+ * 这里存十六进制。速度图使用自己的红→橙→绿→蓝→紫 5 档色板（见
+ * {@link BAR_RATIO_TIERS}），两张图的分档机制一致、色板各自表达速度与时长语义。</p>
  */
 const TIER_HEX_COLORS = {
   teal: '#2C8F87',
@@ -498,19 +499,17 @@ const TIER_HEX_COLORS = {
  * 低比例区；等分会把大半轮次压进第一档，5 档退化成 3 档。阈值固定在这里，不随满格值
  * 变化——满格值由 userConfig 决定，峰值超过时还会上浮，比例才是稳定的语义。</p>
  *
- * <p>配色与延迟分档共用一套冷暖语义（红=差、黄=偏慢、绿=良好、青=最佳）：速度按
- * 比例取档、延迟按秒数取档，两张图不再各用一套色相。五档在红→青之间插入一档亮绿
- * （{@code #17C964}），用于区分 25–45% 与 45–70%；相邻档保留可辨的色相或亮度差，
- * 浅色与深色底上都能读。</p>
+ * <p>配色取色相间隔最大的红→橙→绿→蓝→紫：低档暖色告警，高档冷色表示接近满格，
+ * 紫是最高档的独立标识；相邻档保留可辨的色相与亮度差，浅色与深色底上都能读。</p>
  *
  * <p>区间左闭右开，与其它分档函数保持同一比较口径。</p>
  */
 const BAR_RATIO_TIERS: ReadonlyArray<{ readonly limit: number; readonly color: string }> = [
-  { limit: 0.1, color: TIER_HEX_COLORS.red },
-  { limit: 0.25, color: TIER_HEX_COLORS.yellow },
+  { limit: 0.1, color: '#E5484D' },
+  { limit: 0.25, color: '#F5A524' },
   { limit: 0.45, color: '#17C964' },
-  { limit: 0.7, color: TIER_HEX_COLORS.green },
-  { limit: Number.POSITIVE_INFINITY, color: TIER_HEX_COLORS.teal },
+  { limit: 0.7, color: '#3B82F6' },
+  { limit: Number.POSITIVE_INFINITY, color: '#A855F7' },
 ]
 
 /**
@@ -526,7 +525,7 @@ function barRatioColor(value: number, fullScale: number): string {
   for (const tier of BAR_RATIO_TIERS) {
     if (ratio < tier.limit) return tier.color
   }
-  return BAR_RATIO_TIERS[BAR_RATIO_TIERS.length - 1]?.color ?? '#2C8F87'
+  return BAR_RATIO_TIERS[BAR_RATIO_TIERS.length - 1]?.color ?? '#A855F7'
 }
 
 /**
@@ -622,12 +621,17 @@ type LineChartPoint = {
 }
 
 /**
- * 生成共享折线图 SVG：网格、半透明面积、逐段折线、柔光、流动高光、数据点与最新值标注。
+ * 生成共享折线图 SVG：网格、逐段分档的半透明面积、逐段折线、柔光、流动高光、
+ * 数据点与最新值标注。
  *
  * <p>输出速度趋势与首字耗时共用这一个渲染器，两张图的视觉语言完全一致；差异只在
  * 纵轴口径、满格刻度与数值文本，由调用方传入的格式化函数决定。只使用基础图元
  * （line / polyline / path / circle / text），不引入渐变、滤镜或脚本，桌面端可以
- * 按静态图片光栅化；网格与刻度统一用中性灰，档位色只用于折线、数据点与最新值。</p>
+ * 按静态图片光栅化；网格与刻度统一用中性灰，档位色只用于折线、数据点、面积与最新值。</p>
+ *
+ * <p>面积按折线的每一段分区填充：每段用右端点的档位色、同一透明度铺到底部基线，
+ * 面积颜色与折线、圆点同源，跨过阈值时在数据点处换色；不使用渐变，颜色变化就是
+ * 分档边界本身。</p>
  *
  * <p>每个数据点上方按可用宽度标注数值：点距能并排放下相邻标签时逐点标注，拥挤时
  * 从最右侧样本向左隔点标注，保证相邻标签不互相压住；最新样本由末端大号标签承担，
@@ -646,7 +650,6 @@ type LineChartPoint = {
 function lineChartSvg(
   values: readonly (number | null)[],
   colors: readonly (string | undefined)[],
-  areaColor: string,
   fullScale: number,
   formatGrid: (value: number) => string,
   formatValue: (value: number) => string,
@@ -666,7 +669,7 @@ function lineChartSvg(
   const stepX = innerW / (values.length - 1)
   const xOf = (index: number) => left + index * stepX
   const yOf = (value: number) => top + innerH - Math.min(1, Math.max(0, value) / max) * innerH
-  const colorAt = (index: number) => colors[index] ?? areaColor
+  const colorAt = (index: number) => colors[index] ?? '#3AAC85'
   const points = values.map((value, index) =>
     value === null
       ? null
@@ -693,12 +696,18 @@ function lineChartSvg(
     .join('')
   // 只有含 2 个以上点的连续段才画面积、折线与高光；孤立样本由圆点与最新值标注表达。
   const lineRuns = runs.filter(item => item.length >= 2)
+  // 面积逐段分区：每段从基线沿两点连成的梯形，填右端点的档位色，跨阈值时在点处换色。
   const areas = lineRuns
-    .map(item => {
-      const coords = item.map(point => `${point.x.toFixed(1)},${point.y.toFixed(1)}`)
-      const endX = item[item.length - 1]?.x ?? left
-      return `<path d="M${left},${baseline} ${coords.map(coord => `L${coord}`).join(' ')} L${endX.toFixed(1)},${baseline} Z" fill="${hexToRgba(areaColor, 0.16)}"/>`
-    })
+    .map(item =>
+      item
+        .slice(1)
+        .map((point, index) => {
+          const previous = item[index]
+          if (!previous) return ''
+          return `<path d="M${previous.x.toFixed(1)},${baseline} L${previous.x.toFixed(1)},${previous.y.toFixed(1)} L${point.x.toFixed(1)},${point.y.toFixed(1)} L${point.x.toFixed(1)},${baseline} Z" fill="${hexToRgba(colorAt(point.index), 0.16)}"/>`
+        })
+        .join(''),
+    )
     .join('')
   // 折线逐段分档：每段用右端点的档位色，圆点同色，跨过档位阈值时颜色在点处切换。
   const segments = lineRuns
@@ -785,7 +794,6 @@ function lineChartSvg(
 function speedChartSvg(
   points: readonly number[],
   colors: readonly string[],
-  areaColor: string,
   fullScale: number,
   width = 560,
   height = 110,
@@ -793,7 +801,6 @@ function speedChartSvg(
   return lineChartSvg(
     points,
     colors,
-    areaColor,
     fullScale,
     value => String(Math.round(value)),
     value => value.toFixed(1),
@@ -805,7 +812,7 @@ function speedChartSvg(
 /**
  * 首字耗时趋势图：共享折线渲染器 + 秒口径。
  *
- * <p>与输出速度趋势共用同一套面积、柔光、流动高光、数据点与最新值标注，差异只在
+ * <p>与输出速度趋势共用同一套逐段面积、柔光、流动高光、数据点与最新值标注，差异只在
  * 纵轴换算成秒、刻度用秒文本。缺失样本由共享渲染器切成多段，不跨缺口连线；
  * 有效样本不足 2 个时返回空串，由调用方隐藏图块。</p>
  */
@@ -816,13 +823,9 @@ function latencyChartSvg(
   width = 560,
   height = 110,
 ): string {
-  // 面积色取最右侧样本的颜色：与速度图用顶部平均色铺底同一思路，末端读数与面积同色系。
-  const areaColor =
-    [...colors].reverse().find(color => color !== undefined) ?? TIER_HEX_COLORS.teal
   return lineChartSvg(
     values,
     colors,
-    areaColor,
     fullScaleMs,
     latencySeconds,
     latencySeconds,
@@ -3201,14 +3204,7 @@ function registerUi(on: On): void {
       const barColors = points.map(p => speedColor(p.tps) ?? '#17C964')
       const chartSvg =
         showsCharts && chartHeight > 0
-          ? speedChartSvg(
-              trend,
-              barColors,
-              level.color ?? '#17C964',
-              barFullScale,
-              chartWidth,
-              chartHeight,
-            )
+          ? speedChartSvg(trend, barColors, barFullScale, chartWidth, chartHeight)
           : ''
       // 宽面板首字耗时折线图：与速度折线共用同一份高度预算；纵轴按首字秒数、折线
       // 逐点按延迟分档，与速度的满格刻度无关，两种量不在同一张图里共用纵轴比例。
