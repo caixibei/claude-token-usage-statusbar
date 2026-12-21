@@ -629,6 +629,10 @@ type LineChartPoint = {
  * （line / polyline / path / circle / text），不引入渐变、滤镜或脚本，桌面端可以
  * 按静态图片光栅化；网格与刻度统一用中性灰，档位色只用于折线、数据点与最新值。</p>
  *
+ * <p>每个数据点上方按可用宽度标注数值：点距能并排放下相邻标签时逐点标注，拥挤时
+ * 从最右侧样本向左隔点标注，保证相邻标签不互相压住；最新样本由末端大号标签承担，
+ * 不再重复小标签。</p>
+ *
  * <p>缺失样本（null）把折线切成多段：面积、柔光、折线与流动高光都按连续段分别绘制，
  * 不跨缺口连线，读图时缺口就是缺口。有效点少于 2 个时返回空串，由调用方决定降级。</p>
  *
@@ -746,9 +750,29 @@ function lineChartSvg(
     }
   }
   if (last === null) return ''
+  // 逐点值标签：从最右侧样本向左每隔 stride 个样本标一次，最新样本由末端大号标签
+  // 承担，这里跳过它避免重复。stride 由最长标签的估算宽度与点间距共同决定：点距能
+  // 并排放下相邻标签时逐点标注，拥挤时隔点标注，保证相邻标签不互相压住。
+  const lastIndex = last.index
+  const labelChars = points.reduce(
+    (longest, point) => (point ? Math.max(longest, formatValue(point.value).length) : longest),
+    1,
+  )
+  const labelWidth = labelChars * 6.6 + 8
+  const valueStride = Math.max(1, Math.ceil(labelWidth / stepX))
+  const pointLabels = points
+    .map(point => {
+      if (!point || point.index === lastIndex) return ''
+      const distance = lastIndex - point.index
+      if (distance <= 0 || distance % valueStride !== 0) return ''
+      // 标签压在数据点上方 8px；接近绘图区上沿时退到最小高度，避免被裁掉。
+      const labelY = Math.max(top + 10, point.y - 8)
+      return `<text x="${point.x.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" font-family="monospace" font-size="11" fill="${SVG_LABEL_COLOR}">${formatValue(point.value)}</text>`
+    })
+    .join('')
   const lastColor = colorAt(last.index)
   const labelX = Math.min(width - right, last.x + 8)
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">${grid}${areas}<g opacity="0.16">${glowLines}</g>${segments}${pulses}${dots}<circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="4" fill="${lastColor}" stroke="${hexToRgba(lastColor, 0.3)}" stroke-width="5"/><text x="${labelX.toFixed(1)}" y="${(last.y - 10).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="13" fill="${lastColor}">${formatValue(last.value)}</text></svg>`
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">${grid}${areas}<g opacity="0.16">${glowLines}</g>${segments}${pulses}${dots}${pointLabels}<circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="4" fill="${lastColor}" stroke="${hexToRgba(lastColor, 0.3)}" stroke-width="5"/><text x="${labelX.toFixed(1)}" y="${(last.y - 10).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="13" fill="${lastColor}">${formatValue(last.value)}</text></svg>`
 }
 
 /**

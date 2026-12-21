@@ -1,6 +1,6 @@
 # 📊 usage-toolbar
 
-[![Version](https://img.shields.io/badge/version-0.2.88-2ea44f?style=flat-square)](.claude-plugin/plugin.json)
+[![Version](https://img.shields.io/badge/version-0.2.89-2ea44f?style=flat-square)](.claude-plugin/plugin.json)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Claude%20Desktop%20%7C%20Claude%20Code-6f42c1?style=flat-square)
 ![Type](https://img.shields.io/badge/type-Claude%20mod-ff8c00?style=flat-square)
@@ -57,7 +57,7 @@ Claude Desktop / Claude Code 的用量与提示词增强 mod：⚡ 实时生成�
 
 - 顶部直接给出当前会话最近轮次的平均输出速度、绝对速度档位（如 `70-150`）与模型
 - 三张图各自带标题与一行说明：输出速度趋势（折线）、首字耗时（TTFT，折线）、输出速度明细（块条），不用猜每张图看什么；首字图以秒为纵轴、按延迟分档着色，没有可见文本的请求在折线上断开、不跨缺口连线，并在说明行披露样本数
-- 折线图展示逐个请求的输出速度趋势，每段与圆点按该点的速度档位着色，叠加一条沿折线循环的流动高光；峰值、最低、最新三项读数标在下方，一眼看出波动
+- 两张折线图展示逐个请求的输出速度与首字耗时，每段与圆点按该点档位着色，叠加一条沿折线循环的流动高光；数据点上方按空间标注数值，拥挤时从最新点向左隔点标注，最新值保留大号标签；峰值、最低、最新三项读数标在下方，一眼看出波动
 - 宽面板按最近 N 个模型请求展示三张图（N 由「宽面板请求窗口」配置，默认 20），只统计主会话请求，子代理请求不计入
 - 宽窄视图可切换：「速度视图展示方式」保持「双视图切换」时，页签行最右侧有宽/窄切换按钮（`↔`），初始按「宽视图起始列数」自动判断，手动切换后以选择为准；也可强制「仅窄面板」或「仅宽面板」
 - 窄面板没有图表空间，仍按轮次展示最近 50 轮的块条；重启或 rewind 后先从 SQLite 回填请求读数，不足 3 条时回退轮次口径，标题标注「（请求积累中 N/3）」，攒够 3 条再切回请求级
