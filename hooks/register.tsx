@@ -173,7 +173,7 @@ const STATUS_FLUSH_MS = 500
  * <p>宿主只提供可用行数 {@code bodyRows}，没有行数到像素的换算 API：宿主用自己的
  * 字符行高把面板高度除成行数，插件只能用这个常量把行数还原成像素。宿主升级可能改变
  * 字体、缩放或面板内边距，该常量因此会过期；它只作为“软预算”参与图表高度计算，
- * 图的可读下限由 {@link CHART_MIN_PX} / {@link BARS_MIN_PX} 硬保证，宿主度量变化
+ * 图的可读下限由 {@link CHART_MIN_PX} / {@link LATENCY_MIN_PX} 硬保证，宿主度量变化
  * 最多让明细少显示几条，不会再把图压扁。</p>
  */
 const PANE_ROW_PX = 18
@@ -200,16 +200,16 @@ const DETAIL_ROW_PX = 16
  */
 const CHART_MIN_PX = 96
 /**
- * 逐请求柱状图的最小可读高度（像素）。
+ * 首字耗时柱状图的最小可读高度（像素）。
  *
  * <p>柱状图绘图区 = 高度 − 上边距 21 − 下边距 28；不低于 144px 时绘图区有 95px，
  * 柱顶 11px 读数与左侧 12px 网格标签能分开。它与 {@link CHART_MIN_PX} 一起构成
  * 两张图的“不可再压缩”下限：预算不足时先减少明细条数，不再压缩图。</p>
  */
-const BARS_MIN_PX = 144
+const LATENCY_MIN_PX = 144
 /**
  * 速度视图内各图题与块条之间的间距合计（像素）：根容器 4 个、明细容器 1 个、
- * 柱状图 1 个 gap 加明细区 1 行上边距，共 7 个间距，实测每个约 14px；取 100
+ * 首字耗时图 1 个 gap 加明细区 1 行上边距，共 7 个间距，实测每个约 14px；取 100
  * 留 2px 余量，避免 1–2px 溢出触发滚动条。
  */
 const SPEED_GAP_PX = 100
@@ -384,6 +384,8 @@ type SpeedPoint = {
   genMs: number
   /** 纯生成耗时（毫秒）：排除首字等待的窗口，速度与顶部平均值都按它计算。 */
   genPureMs: number
+  /** 首字耗时（毫秒）：请求级取本次请求，轮级取该轮首个请求；无可见文本时为 null。 */
+  ttftMs: number | null
 }
 
 /** 缓存率：缓存读取 ÷ 输入侧总量；输入侧为 0 时返回 null（无读数）。 */
@@ -607,7 +609,7 @@ const SVG_LABEL_COLOR = '#5F6775'
  * <p>数据来源：速度视图最近若干轮的输出速度（时间顺序）；结果作为 {@code Svg}
  * 的 source 内联绘制。点数少于 2 时返回空串，由调用方降级为字符 sparkline。</p>
  *
- * <p>纵轴上限取调用方传入的满格刻度，不随本组峰值上浮：同一读数在折线、柱状图
+ * <p>纵轴上限取调用方传入的满格刻度，不随本组峰值上浮：同一读数在折线、指标行
  * 与明细块条中占据同一比例，跨轮次、跨会话可比。峰值超过满格时数据点钳在绘图区
  * 上沿，末端读数仍显示精确值。</p>
  *
@@ -630,7 +632,7 @@ function speedChartSvg(
   const bottom = 18
   const innerW = width - left - right
   const innerH = height - top - bottom
-  // 纵轴固定为配置的满格刻度，与柱状图、块条同口径；超格点钳在绘图区上沿。
+  // 纵轴固定为配置的满格刻度，与指标行、块条同口径；超格点钳在绘图区上沿。
   const max = Math.max(1, fullScale)
   const stepX = innerW / (points.length - 1)
   const xOf = (index: number) => left + index * stepX
@@ -683,21 +685,22 @@ function speedChartSvg(
 }
 
 /**
- * 生成轮次柱状图 SVG：每轮一根柱，柱顶标速度、底部标轮次序号、左侧标速度刻度。
+ * 生成首字耗时柱状图 SVG：每根柱对应一个请求（或轮次），柱顶标首字秒数、底部标序号、左侧标秒刻度。
  *
- * <p>柱宽按轮次数均分可用宽度，单根上限 56px，避免宽面板下柱子过细而疏。柱顶数值与
- * 底部序号在步距不足时按间隔稀疏标注：从最新一根向前数，保证最右侧轮次一定有编号与
- * 读数；轮次少、步距够宽时步距为 1，退化为逐根标注。宽度由调用方按面板可用列数传入，
- * 字号不随宽度放大。柱色由调用方按该轮档位传入，和折线图、指标卡保持同一套颜色语义。
- * 无数据时返回空串，由调用方退回字符条形图。</p>
+ * <p>与输出速度柱状图同形不同量：柱高按首字耗时（毫秒）表达、柱色按延迟分档，
+ * 纵轴以秒为单位，读者不会把首字耗时误读成输出速度。柱宽按读数个数均分可用宽度，
+ * 单根上限 56px；柱顶数值与底部序号在步距不足时按间隔稀疏标注，保证最右侧读数
+ * 一定有编号与数值。宽度由调用方按面板可用列数传入，字号不随宽度放大。</p>
  *
- * <p>纵轴上限取调用方传入的满格刻度，不随本组峰值上浮，与折线图、明细块条同口径；
- * 超过满格的柱顶到绘图区上沿，柱顶读数仍是精确值。</p>
+ * <p>纵轴满格由调用方传入（红色阈值与窗口峰值取大）：低于红色阈值时三条刻度与
+ * 分档色一一对应；出现秒级尖峰时也不会把其余柱子压成一条线。超过满格的柱顶到
+ * 绘图区上沿，柱顶读数仍是精确值。没有可见文本的请求（首字耗时为空）画灰色短柱
+ * 占位，保留序号位置但不显示数值，说明行会披露样本数。无数据时返回空串。</p>
  */
-function speedBarsSvg(
-  values: readonly number[],
-  colors: readonly string[],
-  fullScale: number,
+function latencyBarsSvg(
+  values: readonly (number | null)[],
+  colors: readonly (string | undefined)[],
+  fullScaleMs: number,
   width = 560,
   height = 160,
 ): string {
@@ -709,42 +712,53 @@ function speedBarsSvg(
   const bottom = 28
   const innerW = width - left - right
   const innerH = height - top - bottom
-  // 纵轴固定为配置的满格刻度，与折线图、块条同口径；超格柱钳在绘图区上沿。
-  const max = Math.max(1, fullScale)
+  const max = Math.max(1, fullScaleMs)
   const slot = innerW / values.length
   const barW = Math.max(6, Math.min(56, slot * 0.66))
   const baseline = top + innerH
+  // 刻度与柱顶读数统一按秒显示：满 10 秒取整，否则保留一位小数；首字耗时是时长，
+  // 与输出速度的 t/s 刻度分开表达，避免两种量共用同一套纵轴语义。
+  const seconds = (ms: number) => {
+    if (ms <= 0) return '0'
+    return ms >= 10000 ? String(Math.round(ms / 1000)) : (ms / 1000).toFixed(1)
+  }
   const grid = [0, 0.5, 1]
     .map(ratio => {
       const gy = baseline - ratio * innerH
-      const label = Math.round(max * ratio)
-      return `<line x1="${left}" y1="${gy.toFixed(1)}" x2="${width - right}" y2="${gy.toFixed(1)}" stroke="rgba(127,127,127,0.22)" stroke-width="1" stroke-dasharray="3 4"/><text x="${left - 6}" y="${(gy + 5).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="12" fill="${SVG_LABEL_COLOR}">${label}</text>`
+      return `<line x1="${left}" y1="${gy.toFixed(1)}" x2="${width - right}" y2="${gy.toFixed(1)}" stroke="rgba(127,127,127,0.22)" stroke-width="1" stroke-dasharray="3 4"/><text x="${left - 6}" y="${(gy + 5).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="12" fill="${SVG_LABEL_COLOR}">${seconds(max * ratio)}</text>`
     })
     .join('')
-  // 柱顶数值与底部序号按步距稀疏标注：50 轮时 slot 只有 10–20px，逐根标会互相压住。
-  // 从最右一根向前每隔 stride 根标一次，保证最新轮次一定有读数；轮次少时 stride 为 1，
-  // 与逐根标注完全等价。
-  // 柱顶读数实际最长宽度（11px 等宽约 6.6px/字符）决定步距：柱距不足以并排放下
-  // 相邻读数时按 stride 隔根标注，保证最新一根一定有读数。
-  const labelWidth = Math.max(...values.map(value => value.toFixed(1).length)) * 6.6 + 2
+  // 柱顶读数与底部序号按步距稀疏标注：样本多、柱距窄时逐根标会互相压住。
+  // 从最右一根向前每隔 stride 根标一次，保证最新读数一定有数值；空样本没有
+  // 柱顶读数，不计入读数宽度估算。
+  const sampleLabels = values
+    .filter((value): value is number => value !== null)
+    .map(value => seconds(value))
+  const labelWidth = Math.max(1, ...sampleLabels.map(label => label.length)) * 6.6 + 2
   const valueStride = Math.max(1, Math.ceil(labelWidth / slot))
   // 底部序号按两位数字的实际宽度（约 14px）加间距取 22px，字号放大后仍不互相压住。
   const indexStride = Math.max(1, Math.ceil(22 / slot))
   const bars = values
     .map((value, index) => {
       const x = left + index * slot + (slot - barW) / 2
-      const barHeight = Math.max(1, Math.min(innerH, (Math.max(0, value) / max) * innerH))
-      const y = baseline - barHeight
-      const labelY = Math.max(top + 10, y - 5)
       const centerX = x + barW / 2
       const fromEnd = values.length - 1 - index
-      const valueText =
-        fromEnd % valueStride === 0
-          ? `<text x="${centerX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" font-family="monospace" font-size="11" fill="${SVG_LABEL_COLOR}">${value.toFixed(1)}</text>`
-          : ''
       const indexText =
         fromEnd % indexStride === 0
           ? `<text x="${centerX.toFixed(1)}" y="${(height - 8).toFixed(1)}" text-anchor="middle" font-family="monospace" font-size="12" fill="${SVG_LABEL_COLOR}">${index + 1}</text>`
+          : ''
+      if (value === null) {
+        // 无首字样本：灰色短柱占位，保留序号，避免柱序列左移后与明细行序号错位。
+        const stub = Math.max(2, innerH * 0.02)
+        return `<rect x="${x.toFixed(1)}" y="${(baseline - stub).toFixed(1)}" width="${barW.toFixed(1)}" height="${stub.toFixed(1)}" rx="1" fill="rgba(127,127,127,0.35)"/>${indexText}`
+      }
+      const barHeight = Math.max(1, Math.min(innerH, (Math.max(0, value) / max) * innerH))
+      const y = baseline - barHeight
+      // 柱顶读数在柱顶上方 5px；极矮柱时退到最小高度，避免读数压进网格线。
+      const labelY = Math.max(top + 10, y - 5)
+      const valueText =
+        fromEnd % valueStride === 0
+          ? `<text x="${centerX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" font-family="monospace" font-size="11" fill="${SVG_LABEL_COLOR}">${seconds(value)}</text>`
           : ''
       return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${barHeight.toFixed(1)}" rx="2" fill="${colors[index] ?? '#17C964'}"/>${valueText}${indexText}`
     })
@@ -947,7 +961,7 @@ function charsPerTokenNow(): number {
   return charsPerToken ?? DEFAULT_CHARS_PER_TOKEN
 }
 
-/** 延迟（毫秒）对应颜色：升序阈值左闭右开；无样本不着色。 */
+/** 延迟（毫秒）对应颜色（首字耗时柱状图使用）：升序阈值左闭右开；无样本不着色。 */
 function latencyColor(ms: number | null): string | undefined {
   return tierColor(ms, latencyBounds)
 }
@@ -1065,7 +1079,7 @@ function applyViewConfig(options: PluginOptions): void {
  * 任意速度读数的统一颜色：按「速度 / 满格刻度」取 {@link BAR_RATIO_TIERS} 的 5 档。
  *
  * <p>所有展示 tps 的位置共用这一个函数——顶部平均读数与档位标签、峰值/最低/最新指标
- * 卡、趋势折线、每轮块条与同行读数、柱状图、会话视图的平均速度——同一读数在任何视图
+ * 卡、趋势折线、每轮块条与同行读数、会话视图的平均速度——同一读数在任何视图
  * 里颜色一致，不再出现「速度视图一色、会话视图另一色」。</p>
  *
  * <p>基准取配置的满格刻度（{@link barFullScaleTps}），不随本轮峰值上浮：颜色表达的是
@@ -2939,7 +2953,8 @@ function registerUi(on: On): void {
       </Box>
     )
 
-    // 生成速度视图：平均速度、档位、峰值/最低/最新与按面板宽度铺开的读数条。
+    // 速度视图：平均输出速度、档位、峰值/最低/最新、输出速度趋势与首字耗时（TTFT）柱状图，
+    // 以及按面板宽度铺开的输出速度明细条。
     // 宽面板按模型请求（一轮内的一个 step）展示，窄面板按轮次：请求级能看出同一轮里
     // 各次调用被工具间隙摊平前的真实速度；窄面板没有图表空间，轮级更易读。
     const speedView = () => {
@@ -2967,6 +2982,8 @@ function registerUi(on: On): void {
               outputTokens: item.outputTokens,
               genMs: item.genMs,
               genPureMs,
+              // 首字耗时与速度点一一对应；旧记录没有该字段或本次请求无可见文本时为 null。
+              ttftMs: item.ttftMs ?? null,
             }
           })
         : []
@@ -2986,10 +3003,25 @@ function registerUi(on: On): void {
             genMs: round.genMs,
             // 轮次按各步纯生成窗口之和计算；旧记录没有该字段时回退完整耗时。
             genPureMs: genPureOf(round),
+            // 轮级取该轮首个请求的首字耗时；旧记录没有该字段时为 null。
+            ttftMs: round.ttftMs ?? null,
           }))
       const points = useRequests ? requestPoints : roundPoints
       // 文案里的粒度词：请求级与轮级共用同一套图表，标题与说明按它切换。
       const granularity = useRequests ? '请求' : '轮'
+      // 首字耗时读数：与速度点一一对应，缺失（无可见文本的请求）保留 null 占位，
+      // 首字图的柱序号才能与下方输出速度明细的编号继续对齐。
+      const ttftPoints = points.map(point => point.ttftMs)
+      const latencySamples = ttftPoints.filter(value => value !== null).length
+      // 首字图满格取「红色阈值」与窗口内最大样本中的较大者：低于红色阈值时三条刻度
+      // 与分档色同源；出现秒级尖峰时不把其余柱子压成一条线。不新增配置项。
+      // 显式指定 reduce<number>：数组元素可空会让 TS 推断出 number|null 的累加类型，
+      // 后续 Math.max 与满格比较都会报 number|null 不可赋值；初值本身是数字。
+      const latencyPeakMs = ttftPoints.reduce<number>(
+        (peak, value) => (value === null ? peak : Math.max(peak, value)),
+        latencyBounds[2],
+      )
+      const latencyFullScaleMs = Math.max(1, latencyPeakMs)
       // 顶部平均值与各点同口径：分母用纯生成时长之和，不再含首字等待。
       const totalOut = points.reduce((n, p) => n + p.outputTokens, 0)
       const totalGen = points.reduce((n, p) => n + p.genPureMs, 0)
@@ -3023,12 +3055,14 @@ function registerUi(on: On): void {
       // 像素只作软预算。预算顺序为固定文本 → 明细 → 两块图；图有不可压缩的可读下限，
       // 空间不足时先按剩余高度减少明细条数，避免再出现“图被压到刻度互压”的形态。
       const bodyRows = e.props.scroll?.bodyRows ?? 0
-      // 三处图题说明各压成一行：说明只保留口径（满格刻度、是否仅主会话），不再重复
-      // “构成/用途”长句；说明随面板宽度折行，渲染与预算共用同一份拼接结果。
+      // 三处图题说明各压成一行：说明只保留口径（满格刻度、样本数、是否仅主会话），
+      // 不再重复“构成/用途”长句；说明随面板宽度折行，渲染与预算共用同一份拼接结果。
       const trendDesc = useRequests
         ? `仅主会话请求；纵轴满格 ${barFullScaleTps} t/s`
         : `纵轴满格 ${barFullScaleTps} t/s，末端标注最新读数`
-      const barsDesc = `柱高与颜色按满格 ${barFullScaleTps} t/s`
+      // 首字图说明：柱高是时长（秒）而不是速度；样本数披露有多少请求有可见首块，
+      // 样本不足时读者能直接看出灰色占位柱的来由。
+      const latencyDesc = `柱高为首字耗时（秒），颜色按延迟分档；样本 ${latencySamples}/${points.length}`
       // 明细说明中的“显示最近 N 条（共 M 条）”只在截断时出现。预算按含该说明的最长
       // 形态预留行数，避免“截断 → 说明变长 → 再截断”的循环依赖。
       const listDescMax = `条长按满格 ${barFullScaleTps} t/s，末格按比例填充；显示最近 ${points.length} 条（共 ${points.length} 条）`
@@ -3036,14 +3070,14 @@ function registerUi(on: On): void {
       const fixedTextRows =
         6 +
         captionRows(trendDesc, e.props.bodyColumns) +
-        captionRows(barsDesc, e.props.bodyColumns) +
+        captionRows(latencyDesc, e.props.bodyColumns) +
         captionRows(listDescMax, e.props.bodyColumns)
       // 明细每行的高度由块条 SVG 与右侧数值 Text 决定；按 DETAIL_ROW_PX 计，与文本行同口径。
       const barRowBudgetPx = Math.max(BAR_ROW_HEIGHT, DETAIL_ROW_PX)
       // 两张图的可读下限合计：只有两图都会绘制时才需要预留。终端没有 Svg、窄视图不画图，
       // 两者都不占这份预算，明细因此能用满面板。
       const showsCharts = wide && showChart && SvgTag !== null
-      const chartMinTotalPx = showsCharts ? CHART_MIN_PX + BARS_MIN_PX : 0
+      const chartMinTotalPx = showsCharts ? CHART_MIN_PX + LATENCY_MIN_PX : 0
       // 可用高度 = 宿主行数 × PANE_ROW_PX；取不到行数时无法判断可视高度，只能全量
       // 展示并由面板滚动兜底。固定开销含说明/明细行、间距与安全余量。
       const hasRowBudget = bodyRows > 0
@@ -3059,21 +3093,22 @@ function registerUi(on: On): void {
           ? Math.max(1, Math.min(points.length, Math.floor(detailSpacePx / barRowBudgetPx)))
           : points.length
       // 截断保留最新一段：速度视图看的是近期波动，越新的读数越重要；序号沿用全量
-      // 位置，与上方柱状图的序号一一对应，不因截断从 1 重新开始。
+      // 位置，与上方首字耗时图的序号一一对应，不因截断从 1 重新开始。
       const shownPoints = points.slice(Math.max(0, points.length - maxRows))
       const hiddenPoints = points.length - shownPoints.length
       const listDesc =
         hiddenPoints > 0
           ? `条长按满格 ${barFullScaleTps} t/s，末格按比例填充；显示最近 ${shownPoints.length} 条（共 ${points.length} 条）`
           : `条长按满格 ${barFullScaleTps} t/s，末格按比例填充；共 ${points.length} 条`
-      // 满格基准固定取 userConfig（默认 300 t/s）：折线纵轴、柱高、块条长度与颜色
-      // 全部按这个绝对基准表达，同一读数在三张图中占据同一比例，不同轮次、不同会话
-      // 才能直接比较。峰值超过基准时柱与块条一律顶到满格、折线点钳在上沿，不再按
+      // 速度满格基准固定取 userConfig（默认 300 t/s）：折线纵轴、块条长度与颜色
+      // 全部按这个绝对基准表达，同一读数在折线与明细块条两处占据同一比例，不同轮次、
+      // 不同会话才能直接比较。峰值超过基准时块条一律顶到满格、折线点钳在上沿，不再按
       // 峰值上浮，保证「满格」就是配置值本身，说明文字与图形始终同口径；代价是读数
       // 普遍远低于基准时分布分辨率下降，需要更细对比时调整配置值即可。
+      // 首字耗时图使用独立的秒级满格（红色阈值与窗口峰值取大），不参与本基准。
       const barFullScale = barFullScaleTps
       // 两张图共用一份预算：保底下限之外的高度全部归图；上限防止超高面板把折线拉成
-      // 陡壁、把柱子拉成细条。宿主行高估算偏差可能让两图合计略高于真实空间，此时
+      // 陡壁、把首字柱拉成细条。宿主行高估算偏差可能让两图合计略高于真实空间，此时
       // 最坏结果是面板轻微滚动，不会再压到刻度互压。
       const chartSpacePx = showsCharts
         ? hasRowBudget
@@ -3096,14 +3131,16 @@ function registerUi(on: On): void {
               chartHeight,
             )
           : ''
-      // 宽面板柱状图：与折线图共用同一份高度预算，柱高与柱色同按配置满格刻度，
-      // 与块条口径一致，保证同一读数在三处占据同一比例。
-      const barsHeight = showsCharts
-        ? Math.min(460, Math.max(BARS_MIN_PX, Math.round(svgTotal * 0.6)))
+      // 宽面板首字耗时柱状图：与折线图共用同一份高度预算；柱高按首字秒数、柱色按
+      // 延迟分档，与速度的满格刻度无关，两种量不在同一张图里共用纵轴比例。
+      // 无样本的请求画灰色短柱占位，序号仍与下方明细行对齐。
+      const latencyHeight = showsCharts
+        ? Math.min(460, Math.max(LATENCY_MIN_PX, Math.round(svgTotal * 0.6)))
         : 0
-      const barsSvg =
-        showsCharts && barsHeight > 0
-          ? speedBarsSvg(trend, barColors, barFullScale, chartWidth, barsHeight)
+      const latencyColors = ttftPoints.map(value => latencyColor(value))
+      const latencySvg =
+        showsCharts && latencyHeight > 0
+          ? latencyBarsSvg(ttftPoints, latencyColors, latencyFullScaleMs, chartWidth, latencyHeight)
           : ''
       // 窄面板块条：序号 2 列 + 两个间距 + 数值列，其余列给条；按同样的列宽系数换算并
       // 向下取整，与图表宽度同一口径。数值列按本轮读数的实际字符数取 4–6 列：常规
@@ -3135,11 +3172,11 @@ function registerUi(on: On): void {
               标题与说明各占一行，读者不用猜这张图看什么。 */}
           {chartSvg !== '' && SvgTag !== null && (
             <Box flexDirection="column">
-              <Text size="caption" weight="bold">速度趋势</Text>
+              <Text size="caption" weight="bold">输出速度趋势</Text>
               <Text dimColor size="caption">{trendDesc}</Text>
               <SvgTag
                 source={chartSvg}
-                alt={`最近 ${trend.length} ${granularity}生成速度趋势，最新 ${latest === null ? '—' : latest.toFixed(1)} t/s`}
+                alt={`最近 ${trend.length} ${granularity}输出速度趋势，最新 ${latest === null ? '—' : latest.toFixed(1)} t/s`}
                 width={chartWidth}
                 height={chartHeight}
               />
@@ -3156,18 +3193,19 @@ function registerUi(on: On): void {
             <Text dimColor size="caption">{useRequests ? '还没有可展示的请求' : '还没有完成的轮次'}</Text>
           ) : (
             <Box flexDirection="column" gap={1}>
-              {barsSvg !== '' && SvgTag !== null && (
-                // 宽面板保留垂直柱状图：柱顶有数值、底部有读数序号、左侧有刻度。
+              {latencySvg !== '' && SvgTag !== null && (
+                // 宽面板第二张图：每根柱对应一个请求，柱顶标首字秒数、底部标读数序号、
+                // 左侧标秒刻度；纵轴与上方速度折线互不共用，读图时不会把两种量混在一起。
                 <Box flexDirection="column" gap={1}>
                   <Box flexDirection="column">
-                    <Text size="caption" weight="bold">逐{granularity}柱状图</Text>
-                    <Text dimColor size="caption">{barsDesc}</Text>
+                    <Text size="caption" weight="bold">首字耗时（TTFT）</Text>
+                    <Text dimColor size="caption">{latencyDesc}</Text>
                   </Box>
                   <SvgTag
-                    source={barsSvg}
-                    alt={`最近 ${points.length} ${granularity}生成速度柱状图，峰值 ${peak === null ? '—' : peak.toFixed(1)} t/s`}
+                    source={latencySvg}
+                    alt={`最近 ${points.length} ${granularity}首字耗时（TTFT），样本 ${latencySamples} 个`}
                     width={chartWidth}
-                    height={barsHeight}
+                    height={latencyHeight}
                   />
                 </Box>
               )}
@@ -3176,7 +3214,7 @@ function registerUi(on: On): void {
                 // 条数与 SVG 路径共用同一份截断结果；被截断时标题写成“显示数/总数”，
                 // 避免终端面板被挤进滚动区又看不到截断提示。
                 <Box flexDirection="column">
-                  <Text dimColor size="caption">最近 {shownPoints.length}{hiddenPoints > 0 ? `/${points.length}` : ''} {granularity}生成速度</Text>
+                  <Text dimColor size="caption">最近 {shownPoints.length}{hiddenPoints > 0 ? `/${points.length}` : ''} {granularity}输出速度</Text>
                   {shownPoints.map((point, offset) => {
                     // 截断后首条的编号接着全量序号往下排，避免与上方图表的序号错位。
                     const index = points.length - shownPoints.length + offset
@@ -3203,12 +3241,12 @@ function registerUi(on: On): void {
                 // 说明里披露“显示最近 N 条（共 M 条）”。数值省略 " t/s"。
                 <Box flexDirection="column">
                   <Box flexDirection="column">
-                    <Text size="caption" weight="bold">逐{granularity}明细</Text>
+                    <Text size="caption" weight="bold">输出速度明细</Text>
                     <Text dimColor size="caption">{listDesc}</Text>
                   </Box>
                   <Box flexDirection="column" marginTop={1}>
                     {shownPoints.map((point, offset) => {
-                      // 截断后首条的编号接着全量序号往下排，与上方柱状图的序号对齐。
+                      // 截断后首条的编号接着全量序号往下排，与上方首字耗时图的序号对齐。
                       const index = points.length - shownPoints.length + offset
                       const tps = point.tps
                       // 块条与右侧读数共用统一分档色：条越长颜色越冷，一行之内不出现两套颜色。
@@ -3226,7 +3264,7 @@ function registerUi(on: On): void {
                               barRowPx,
                               BAR_ROW_HEIGHT,
                             )}
-                            alt={`第 ${index + 1} ${granularity}生成速度 ${tps.toFixed(1)} t/s`}
+                            alt={`第 ${index + 1} ${granularity}输出速度 ${tps.toFixed(1)} t/s`}
                             width={barRowPx}
                             height={BAR_ROW_HEIGHT}
                           />
