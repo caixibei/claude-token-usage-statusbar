@@ -476,6 +476,19 @@ function tpsLabel(tps: number | null): string {
 }
 
 /**
+ * 全图统一的分档色板：红=差、黄=偏慢、绿=良好、青=最佳。
+ *
+ * <p>宿主的文本语义色（{@code warning}/{@code error}）不能写进 SVG 的 fill/stroke，
+ * 这里存十六进制；速度图与首字图都只从这里取色，保证两套分档的色相完全一致。</p>
+ */
+const TIER_HEX_COLORS = {
+  teal: '#2C8F87',
+  green: '#3AAC85',
+  yellow: '#F5A524',
+  red: '#E5484D',
+} as const
+
+/**
  * 块条达成比例的分档阈值与配色：按「本轮速度 / 满格刻度」取 5 档。
  *
  * <p>为什么不用十档绝对速度色：块条长度本身就是「离满格还有多远」，颜色若按绝对速度
@@ -485,18 +498,19 @@ function tpsLabel(tps: number | null): string {
  * 低比例区；等分会把大半轮次压进第一档，5 档退化成 3 档。阈值固定在这里，不随满格值
  * 变化——满格值由 userConfig 决定，峰值超过时还会上浮，比例才是稳定的语义。</p>
  *
- * <p>配色取色相间隔最大的红→橙→绿→蓝→紫，并提高饱和度：早期的青绿与青蓝两档
- * 色相只差 38°、饱和度也低，在 38%–48% 这种常见区间里肉眼几乎分不出差别。现在相邻
- * 档最小色相间隔约 40°，且红与橙、绿与蓝的亮度差同时拉开，浅色与深色底上都可读。</p>
+ * <p>配色与延迟分档共用一套冷暖语义（红=差、黄=偏慢、绿=良好、青=最佳）：速度按
+ * 比例取档、延迟按秒数取档，两张图不再各用一套色相。五档在红→青之间插入一档亮绿
+ * （{@code #17C964}），用于区分 25–45% 与 45–70%；相邻档保留可辨的色相或亮度差，
+ * 浅色与深色底上都能读。</p>
  *
  * <p>区间左闭右开，与其它分档函数保持同一比较口径。</p>
  */
 const BAR_RATIO_TIERS: ReadonlyArray<{ readonly limit: number; readonly color: string }> = [
-  { limit: 0.1, color: '#E5484D' },
-  { limit: 0.25, color: '#F5A524' },
+  { limit: 0.1, color: TIER_HEX_COLORS.red },
+  { limit: 0.25, color: TIER_HEX_COLORS.yellow },
   { limit: 0.45, color: '#17C964' },
-  { limit: 0.7, color: '#3B82F6' },
-  { limit: Number.POSITIVE_INFINITY, color: '#A855F7' },
+  { limit: 0.7, color: TIER_HEX_COLORS.green },
+  { limit: Number.POSITIVE_INFINITY, color: TIER_HEX_COLORS.teal },
 ]
 
 /**
@@ -512,7 +526,7 @@ function barRatioColor(value: number, fullScale: number): string {
   for (const tier of BAR_RATIO_TIERS) {
     if (ratio < tier.limit) return tier.color
   }
-  return BAR_RATIO_TIERS[BAR_RATIO_TIERS.length - 1]?.color ?? '#A855F7'
+  return BAR_RATIO_TIERS[BAR_RATIO_TIERS.length - 1]?.color ?? '#2C8F87'
 }
 
 /**
@@ -599,15 +613,24 @@ function contextBarSvg(percent: number, fill: string): string {
 /** 图表刻度与柱顶数值的中性灰：比旧的 #8A8F98 更深，保证 9px 小字在浅色底上可读，深色底仍可分辨。 */
 const SVG_LABEL_COLOR = '#5F6775'
 
+/** 折线图上的一个有效读数点；缺口不生成点，折线在缺口处断开。 */
+type LineChartPoint = {
+  value: number
+  index: number
+  x: number
+  y: number
+}
+
 /**
- * 生成速度趋势 SVG：折线、半透明面积、三条水平网格线与最新值标注。
+ * 生成共享折线图 SVG：网格、半透明面积、逐段折线、柔光、流动高光、数据点与最新值标注。
  *
- * <p>只使用基础图元（line / polyline / path / circle / text），不引入渐变、滤镜
- * 或脚本，桌面端可以按静态图片光栅化；网格与刻度统一用中性灰，在浅色和深色
- * 底色上都可读，档位色只用于折线、数据点与最新值。</p>
+ * <p>输出速度趋势与首字耗时共用这一个渲染器，两张图的视觉语言完全一致；差异只在
+ * 纵轴口径、满格刻度与数值文本，由调用方传入的格式化函数决定。只使用基础图元
+ * （line / polyline / path / circle / text），不引入渐变、滤镜或脚本，桌面端可以
+ * 按静态图片光栅化；网格与刻度统一用中性灰，档位色只用于折线、数据点与最新值。</p>
  *
- * <p>数据来源：速度视图最近若干轮的输出速度（时间顺序）；结果作为 {@code Svg}
- * 的 source 内联绘制。点数少于 2 时返回空串，由调用方降级为字符 sparkline。</p>
+ * <p>缺失样本（null）把折线切成多段：面积、柔光、折线与流动高光都按连续段分别绘制，
+ * 不跨缺口连线，读图时缺口就是缺口。有效点少于 2 个时返回空串，由调用方决定降级。</p>
  *
  * <p>纵轴上限取调用方传入的满格刻度，不随本组峰值上浮：同一读数在折线、指标行
  * 与明细块条中占据同一比例，跨轮次、跨会话可比。峰值超过满格时数据点钳在绘图区
@@ -616,15 +639,17 @@ const SVG_LABEL_COLOR = '#5F6775'
  * <p>宽度由调用方按面板可用列数传入，viewBox 与像素尺寸保持 1:1：面板变宽时
  * 只增加横向绘图空间，刻度与数值字号不变，不会被整体放粗。</p>
  */
-function speedChartSvg(
-  points: readonly number[],
-  colors: readonly string[],
+function lineChartSvg(
+  values: readonly (number | null)[],
+  colors: readonly (string | undefined)[],
   areaColor: string,
   fullScale: number,
-  width = 560,
-  height = 110,
+  formatGrid: (value: number) => string,
+  formatValue: (value: number) => string,
+  width: number,
+  height: number,
 ): string {
-  if (points.length < 2) return ''
+  if (values.length < 2 || values.filter(value => value !== null).length < 2) return ''
   const left = 36
   const right = 14
   // 上边距留给超格时贴顶的末端读数标签（13px 字高），下边距容纳底部刻度基线偏移。
@@ -634,68 +659,131 @@ function speedChartSvg(
   const innerH = height - top - bottom
   // 纵轴固定为配置的满格刻度，与指标行、块条同口径；超格点钳在绘图区上沿。
   const max = Math.max(1, fullScale)
-  const stepX = innerW / (points.length - 1)
+  const stepX = innerW / (values.length - 1)
   const xOf = (index: number) => left + index * stepX
   const yOf = (value: number) => top + innerH - Math.min(1, Math.max(0, value) / max) * innerH
   const colorAt = (index: number) => colors[index] ?? areaColor
-  const pointsAt = points.map((value, index) => ({
-    value,
-    index,
-    x: xOf(index),
-    y: yOf(value),
-  }))
-  const coords = pointsAt.map(point => `${point.x.toFixed(1)},${point.y.toFixed(1)}`)
+  const points = values.map((value, index) =>
+    value === null
+      ? null
+      : { value, index, x: xOf(index), y: yOf(value) },
+  )
+  // 连续段：缺口两侧分开绘制，面积与高光不跨越缺失样本。
+  const runs: LineChartPoint[][] = []
+  let run: LineChartPoint[] = []
+  for (const point of points) {
+    if (point) {
+      run.push(point)
+    } else if (run.length > 0) {
+      runs.push(run)
+      run = []
+    }
+  }
+  if (run.length > 0) runs.push(run)
   const baseline = (top + innerH).toFixed(1)
-  const lastPoint = pointsAt[pointsAt.length - 1] ?? { x: left, y: top, value: 0 }
-  const lastColor = colorAt(points.length - 1)
   const grid = [0, 0.5, 1]
     .map(ratio => {
       const gy = top + innerH - ratio * innerH
-      const label = Math.round(max * ratio)
-      return `<line x1="${left}" y1="${gy.toFixed(1)}" x2="${width - right}" y2="${gy.toFixed(1)}" stroke="rgba(127,127,127,0.22)" stroke-width="1" stroke-dasharray="3 4"/><text x="${left - 6}" y="${(gy + 5).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="12" fill="${SVG_LABEL_COLOR}">${label}</text>`
+      return `<line x1="${left}" y1="${gy.toFixed(1)}" x2="${width - right}" y2="${gy.toFixed(1)}" stroke="rgba(127,127,127,0.22)" stroke-width="1" stroke-dasharray="3 4"/><text x="${left - 6}" y="${(gy + 5).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="12" fill="${SVG_LABEL_COLOR}">${formatGrid(max * ratio)}</text>`
     })
     .join('')
-  const areaPath = `M${left},${baseline} ${coords.map(coord => `L${coord}`).join(' ')} L${lastPoint.x.toFixed(1)},${baseline} Z`
-  // 折线逐段分档：每段用右端点的档位色，圆点同色，跨过档位阈值时颜色在点处切换。
-  const segmentLines = pointsAt
-    .slice(1)
-    .map((point, index) => {
-      const previous = pointsAt[index]
-      if (!previous) return ''
-      return `<line x1="${previous.x.toFixed(1)}" y1="${previous.y.toFixed(1)}" x2="${point.x.toFixed(1)}" y2="${point.y.toFixed(1)}" stroke="${colorAt(point.index)}" stroke-width="2.4" stroke-linecap="round"/>`
+  // 只有含 2 个以上点的连续段才画面积、折线与高光；孤立样本由圆点与最新值标注表达。
+  const lineRuns = runs.filter(item => item.length >= 2)
+  const areas = lineRuns
+    .map(item => {
+      const coords = item.map(point => `${point.x.toFixed(1)},${point.y.toFixed(1)}`)
+      const endX = item[item.length - 1]?.x ?? left
+      return `<path d="M${left},${baseline} ${coords.map(coord => `L${coord}`).join(' ')} L${endX.toFixed(1)},${baseline} Z" fill="${hexToRgba(areaColor, 0.16)}"/>`
     })
+    .join('')
+  // 折线逐段分档：每段用右端点的档位色，圆点同色，跨过档位阈值时颜色在点处切换。
+  const segments = lineRuns
+    .map(item =>
+      item
+        .slice(1)
+        .map((point, index) => {
+          const previous = item[index]
+          if (!previous) return ''
+          return `<line x1="${previous.x.toFixed(1)}" y1="${previous.y.toFixed(1)}" x2="${point.x.toFixed(1)}" y2="${point.y.toFixed(1)}" stroke="${colorAt(point.index)}" stroke-width="2.4" stroke-linecap="round"/>`
+        })
+        .join(''),
+    )
     .join('')
   // 柔光：同一条折线加粗、低透明度铺底，兼容不支持 filter 的宿主。
-  const glowLines = pointsAt
-    .slice(1)
-    .map((point, index) => {
-      const previous = pointsAt[index]
-      if (!previous) return ''
-      return `<line x1="${previous.x.toFixed(1)}" y1="${previous.y.toFixed(1)}" x2="${point.x.toFixed(1)}" y2="${point.y.toFixed(1)}" stroke="${colorAt(point.index)}" stroke-width="7" stroke-linecap="round"/>`
+  const glowLines = lineRuns
+    .map(item =>
+      item
+        .slice(1)
+        .map((point, index) => {
+          const previous = item[index]
+          if (!previous) return ''
+          return `<line x1="${previous.x.toFixed(1)}" y1="${previous.y.toFixed(1)}" x2="${point.x.toFixed(1)}" y2="${point.y.toFixed(1)}" stroke="${colorAt(point.index)}" stroke-width="7" stroke-linecap="round"/>`
+        })
+        .join(''),
+    )
+    .join('')
+  // 流动高光：白色短划线沿每段折线循环，SMIL 在 SVG 内自行播放，宿主无需逐帧重绘。
+  const pulses = lineRuns
+    .map(item => {
+      const coords = item.map(point => `${point.x.toFixed(1)},${point.y.toFixed(1)}`)
+      return `<polyline points="${coords.join(' ')}" fill="none" stroke="rgba(255,255,255,0.88)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="12 122"><animate attributeName="stroke-dashoffset" from="0" to="-134" dur="2.8s" repeatCount="indefinite"/></polyline>`
     })
     .join('')
-  const dots = pointsAt
-    .map(point => `<circle cx="${point.x.toFixed(1)}" cy="${point.y.toFixed(1)}" r="2" fill="${colorAt(point.index)}"/>`)
+  const dots = points
+    .map(point =>
+      point
+        ? `<circle cx="${point.x.toFixed(1)}" cy="${point.y.toFixed(1)}" r="2" fill="${colorAt(point.index)}"/>`
+        : '',
+    )
     .join('')
-  const labelX = Math.min(width - right, lastPoint.x + 8)
-  // 流动高光：白色短划线沿折线循环，SMIL 在 SVG 内自行播放，宿主无需逐帧重绘。
-  const pulse = `<polyline points="${coords.join(' ')}" fill="none" stroke="rgba(255,255,255,0.88)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="12 122"><animate attributeName="stroke-dashoffset" from="0" to="-134" dur="2.8s" repeatCount="indefinite"/></polyline>`
-
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">${grid}<path d="${areaPath}" fill="${hexToRgba(areaColor, 0.16)}"/><g opacity="0.16">${glowLines}</g>${segmentLines}${pulse}${dots}<circle cx="${lastPoint.x.toFixed(1)}" cy="${lastPoint.y.toFixed(1)}" r="4" fill="${lastColor}" stroke="${hexToRgba(lastColor, 0.3)}" stroke-width="5"/><text x="${labelX.toFixed(1)}" y="${(lastPoint.y - 10).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="13" fill="${lastColor}">${lastPoint.value.toFixed(1)}</text></svg>`
+  // 最新值取最右侧样本；末尾是缺口时向左回退，标签不会挂在没有数据的位置。
+  let last: LineChartPoint | null = null
+  for (let index = points.length - 1; index >= 0; index -= 1) {
+    const point = points[index]
+    if (point) {
+      last = point
+      break
+    }
+  }
+  if (last === null) return ''
+  const lastColor = colorAt(last.index)
+  const labelX = Math.min(width - right, last.x + 8)
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">${grid}${areas}<g opacity="0.16">${glowLines}</g>${segments}${pulses}${dots}<circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="4" fill="${lastColor}" stroke="${hexToRgba(lastColor, 0.3)}" stroke-width="5"/><text x="${labelX.toFixed(1)}" y="${(last.y - 10).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="13" fill="${lastColor}">${formatValue(last.value)}</text></svg>`
 }
 
 /**
- * 生成首字耗时折线 SVG：逐请求（或轮次）的秒数折线、数据点与最新值标注。
+ * 输出速度趋势图：共享折线渲染器 + t/s 口径。
  *
- * <p>与输出速度折线同形不同量：纵轴把首字耗时（毫秒）换算成秒，颜色按延迟分档，
- * 读者不会把首字耗时误读成输出速度。只连接相邻两个都有样本的点：没有可见文本的
- * 请求是缺失样本，跨缺口连线会把空白画成正常读数；缺口两侧各自断开，读图时能
- * 直接看出哪些请求没有首字。最新值标注取最右侧的样本，末尾缺失时向左回退，
- * 不会把标签挂在没有数据的位置。</p>
+ * <p>数据来源：速度视图最近若干轮的输出速度（时间顺序）；结果作为 {@code Svg}
+ * 的 source 内联绘制。点数少于 2 时返回空串，由调用方降级为字符 sparkline。
+ * 纵轴刻度取整，末端读数保留一位小数，与指标行同口径。</p>
+ */
+function speedChartSvg(
+  points: readonly number[],
+  colors: readonly string[],
+  areaColor: string,
+  fullScale: number,
+  width = 560,
+  height = 110,
+): string {
+  return lineChartSvg(
+    points,
+    colors,
+    areaColor,
+    fullScale,
+    value => String(Math.round(value)),
+    value => value.toFixed(1),
+    width,
+    height,
+  )
+}
+
+/**
+ * 首字耗时趋势图：共享折线渲染器 + 秒口径。
  *
- * <p>纵轴满格由调用方传入（红色阈值与窗口峰值取大）：低于红色阈值时三条刻度与
- * 分档色一一对应；出现秒级尖峰时也不会把其余读数压平。超过满格的点钳在绘图区
- * 上沿，最新值标注仍是精确值。有效样本为空时返回空串，由调用方隐藏图块。</p>
+ * <p>与输出速度趋势共用同一套面积、柔光、流动高光、数据点与最新值标注，差异只在
+ * 纵轴换算成秒、刻度用秒文本。缺失样本由共享渲染器切成多段，不跨缺口连线；
+ * 有效样本不足 2 个时返回空串，由调用方隐藏图块。</p>
  */
 function latencyChartSvg(
   values: readonly (number | null)[],
@@ -704,59 +792,19 @@ function latencyChartSvg(
   width = 560,
   height = 110,
 ): string {
-  if (values.length < 2) return ''
-  const left = 36
-  const right = 14
-  // 上边距留给贴顶的最新值标签，下边距容纳底部刻度基线偏移。
-  const top = 17
-  const bottom = 18
-  const innerW = width - left - right
-  const innerH = height - top - bottom
-  const max = Math.max(1, fullScaleMs)
-  const stepX = innerW / (values.length - 1)
-  const xOf = (index: number) => left + index * stepX
-  const yOf = (ms: number) => top + innerH - Math.min(1, Math.max(0, ms) / max) * innerH
-  const grid = [0, 0.5, 1]
-    .map(ratio => {
-      const gy = top + innerH - ratio * innerH
-      return `<line x1="${left}" y1="${gy.toFixed(1)}" x2="${width - right}" y2="${gy.toFixed(1)}" stroke="rgba(127,127,127,0.22)" stroke-width="1" stroke-dasharray="3 4"/><text x="${left - 6}" y="${(gy + 5).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="12" fill="${SVG_LABEL_COLOR}">${latencySeconds(max * ratio)}</text>`
-    })
-    .join('')
-  const points = values.map((value, index) =>
-    value === null
-      ? null
-      : { value, x: xOf(index), y: yOf(value), color: colors[index] ?? '#3B82F6' },
+  // 面积色取最右侧样本的颜色：与速度图用顶部平均色铺底同一思路，末端读数与面积同色系。
+  const areaColor =
+    [...colors].reverse().find(color => color !== undefined) ?? TIER_HEX_COLORS.teal
+  return lineChartSvg(
+    values,
+    colors,
+    areaColor,
+    fullScaleMs,
+    latencySeconds,
+    latencySeconds,
+    width,
+    height,
   )
-  // 逐段连线：两端都有样本才画，缺口处留空。
-  const segments = points
-    .slice(1)
-    .map((point, index) => {
-      const previous = points[index]
-      if (!point || !previous) return ''
-      return `<line x1="${previous.x.toFixed(1)}" y1="${previous.y.toFixed(1)}" x2="${point.x.toFixed(1)}" y2="${point.y.toFixed(1)}" stroke="${point.color}" stroke-width="2.4" stroke-linecap="round"/>`
-    })
-    .join('')
-  const dots = points
-    .map(point =>
-      point
-        ? `<circle cx="${point.x.toFixed(1)}" cy="${point.y.toFixed(1)}" r="2.5" fill="${point.color}"/>`
-        : '',
-    )
-    .join('')
-  // 最新值取最右侧样本：末尾是缺口时向左回退。
-  let latest: { value: number; x: number; y: number; color: string } | null = null
-  for (let index = points.length - 1; index >= 0; index -= 1) {
-    const point = points[index]
-    if (point) {
-      latest = point
-      break
-    }
-  }
-  if (latest === null) return ''
-  const labelX = Math.min(width - right, latest.x + 8)
-  const labelY = Math.max(top + 12, latest.y - 10)
-  const label = `<text x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="end" font-family="monospace" font-size="13" fill="${latest.color}">${latencySeconds(latest.value)}</text>`
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">${grid}${segments}${dots}${label}</svg>`
 }
 
 /**
@@ -958,27 +1006,13 @@ function latencyColor(ms: number | null): string | undefined {
   return tierColor(ms, latencyBounds)
 }
 
-/**
- * 首字耗时图用的 SVG 色值。
- *
- * <p>与 {@link latencyColor} 同一套判断阈值，但这里输出十六进制：宿主的 {@code warning}/{@code error}
- * 是文本语义标记，写进 SVG 的 {@code fill}/{@code stroke} 不合法，浏览器会回退成黑色，
- * 柱色/线色全部失真。</p>
- */
-const LATENCY_CHART_COLORS = {
-  teal: '#2C8F87',
-  green: '#3AAC85',
-  yellow: '#F5A524',
-  red: '#E5484D',
-} as const
-
-/** 首字耗时的 SVG 色值：阈值与 {@link latencyColor} 一致，返回可直接用于 SVG 的十六进制。 */
+/** 首字耗时的 SVG 色值：阈值与 {@link latencyColor} 一致，十六进制取自 {@link TIER_HEX_COLORS}。 */
 function latencyChartColor(ms: number | null): string | undefined {
   if (ms === null) return undefined
-  if (ms < latencyBounds[0]) return LATENCY_CHART_COLORS.teal
-  if (ms < latencyBounds[1]) return LATENCY_CHART_COLORS.green
-  if (ms < latencyBounds[2]) return LATENCY_CHART_COLORS.yellow
-  return LATENCY_CHART_COLORS.red
+  if (ms < latencyBounds[0]) return TIER_HEX_COLORS.teal
+  if (ms < latencyBounds[1]) return TIER_HEX_COLORS.green
+  if (ms < latencyBounds[2]) return TIER_HEX_COLORS.yellow
+  return TIER_HEX_COLORS.red
 }
 
 /** 首字耗时图的秒刻度文本：满 10 秒取整，否则保留一位小数。 */

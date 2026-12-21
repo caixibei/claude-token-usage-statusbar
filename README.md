@@ -1,6 +1,6 @@
 # 📊 usage-toolbar
 
-[![Version](https://img.shields.io/badge/version-0.2.87-2ea44f?style=flat-square)](.claude-plugin/plugin.json)
+[![Version](https://img.shields.io/badge/version-0.2.88-2ea44f?style=flat-square)](.claude-plugin/plugin.json)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Claude%20Desktop%20%7C%20Claude%20Code-6f42c1?style=flat-square)
 ![Type](https://img.shields.io/badge/type-Claude%20mod-ff8c00?style=flat-square)
@@ -144,15 +144,17 @@ Claude Desktop / Claude Code 的用量与提示词增强 mod：⚡ 实时生成�
 
 ### ⚙️ 速度满格与分档配置
 
-所有 tps 读数——顶部平均速度与档位标签、峰值/最低/最新、块条与同行读数、会话视图的平均速度——统一按「速度 / 满格刻度」分 5 档着色，区间左闭右开。首字耗时折线图不参与此分档，它按「延迟分档配置」的 2/4/8 秒着色：
+所有 tps 读数——顶部平均速度与档位标签、峰值/最低/最新、块条与同行读数、会话视图的平均速度——统一按「速度 / 满格刻度」分 5 档着色，区间左闭右开。首字耗时折线图不按比例取档，它按「延迟分档配置」的 2/4/8 秒阈值取同一套色板：
 
 | 达成满格比例 | 颜色 | 满格 300 时对应 |
 |---|---|---|
 | `<10%` | 红 `#E5484D` | `<30` t/s |
-| `10–25%` | 橙 `#F5A524` | 30–75 |
-| `25–45%` | 绿 `#17C964` | 75–135 |
-| `45–70%` | 蓝 `#3B82F6` | 135–210 |
-| `≥70%` | 紫 `#A855F7` | ≥210 |
+| `10–25%` | 黄 `#F5A524` | 30–75 |
+| `25–45%` | 亮绿 `#17C964` | 75–135 |
+| `45–70%` | 绿 `#3AAC85` | 135–210 |
+| `≥70%` | 青 `#2C8F87` | ≥210 |
+
+速度与延迟共用同一套「红=差、黄=偏慢、绿=良好、青=最佳」的冷暖语义：速度按达成比例取档，延迟按 2/4/8 秒取档，两张图不再各用一套色相（旧版的蓝/紫档已取消）。
 
 满格刻度通过 `userConfig` 的 `barFullScaleTps` 配置（默认 300），`/config` 中对应 `usage-toolbar.barFullScaleTps`，也可写入 `~/.claude/settings.json` 的 `pluginConfigs.usage-toolbar.options`。折线纵轴、柱高、块条长度与颜色共用这个基准；峰值超过基准时柱与块条一律顶到满格、折线点钳在上沿，纵轴不再上浮。配置改动在插件重新加载后生效。
 
