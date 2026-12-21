@@ -156,7 +156,7 @@ export type EnhanceState = {
 }
 
 /** 面板当前视图。 */
-export type UsageView = 'speed' | 'enhance' | 'session' | 'agents'
+export type UsageView = 'speed' | 'enhance' | 'session' | 'agents' | 'title'
 
 /** 输入框上方状态轮播的当前状态。 */
 export type TickerState = {
@@ -190,6 +190,29 @@ export type SessionTitleState = {
   generatedAt: number
   /** 会话首条用户消息（截断），让每次提炼兼顾会话整体目标。 */
   firstPrompt?: string
+}
+
+/**
+ * 一次标题提炼的里程碑，供「标题」页签按时间线展示。
+ *
+ * <p>记录发生在标题生成时；最新一条在设置钩子真正写入后由面板显示为「当前」，
+ * 尚未写入时显示为「待应用」。previous 保存上一条标题，用于展示变化来源。</p>
+ */
+export type TitleMilestone = {
+  /** 生成时间（epoch 毫秒）。 */
+  at: number
+  /** 首轮提炼或轮次刷新。 */
+  kind: 'first' | 'refresh'
+  /** 完整标题（日期前缀_摘要）。 */
+  title: string
+  /** 上一条完整标题；首次提炼时缺省。 */
+  previous?: string
+  /** 触发时已完成的轮数。 */
+  turn: number
+  /** 提炼使用的模型 id。 */
+  model: string
+  /** 模型调用耗时（毫秒）。 */
+  durationMs: number
 }
 
 /** 一次历史会话的用量快照，按会话 ID 区分。 */
@@ -229,6 +252,10 @@ declare module 'claude-code' {
       ticker: Shaped<TickerState | null>
       /** 会话标题提炼结果；null 表示尚未提炼。 */
       titleState: Shaped<SessionTitleState | null>
+      /** 标题里程碑；最新一条在下，最多保留 50 条。 */
+      titleHistory: Shaped<TitleMilestone[]>
+      /** 标题时间线的行偏移；-1 表示贴底（最新）。 */
+      titleScroll: Shaped<number>
     }
   }
 }

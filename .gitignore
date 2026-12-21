@@ -5,3 +5,6 @@
 node_modules/
 *.log
 /docs/
+
+# 标题设置钩子读取的会话级缓存
+.usage-title-cache/

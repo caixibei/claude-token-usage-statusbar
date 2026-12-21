@@ -17,6 +17,7 @@ import type {
   SessionTitleState,
   SessionTotals,
   TickerState,
+  TitleMilestone,
   UsageRequest,
   UsageRound,
   UsageView,
@@ -131,6 +132,23 @@ const titleState = atom(
   // 前缀从 12 位时间改为 8 位日期，旧形状整体作废，热重载后重新提炼。
   { shape: 'title-state-2' },
 )
+/**
+ * 标题里程碑列表，按时间从旧到新排列。
+ *
+ * <p>会话内状态热重载后保留；写入跨会话存储，应用重启后按会话恢复。最新一条
+ * 是否已应用由设置钩子写回的 appliedTitle 判定，未应用时在时间线上显示空心圆点。</p>
+ */
+const titleHistory = atom(
+  { plugin: 'usage-toolbar', key: 'titleHistory' } as const,
+  [] as TitleMilestone[],
+  { shape: 'title-history-1' },
+)
+/** 标题时间线的行偏移；-1 表示贴底（最新）。 */
+const titleScroll = atom(
+  { plugin: 'usage-toolbar', key: 'titleScroll' } as const,
+  -1 as number,
+  { shape: 'title-scroll-1' },
+)
 
 /** 增强记录跨会话存储键；最多保留 200 条。 */
 const ENHANCE_STORE_KEY = 'enhance-records'
@@ -204,22 +222,59 @@ const SPEED_GAP_PX = 100
  * 面板下低估（实测 440px 宽时三处说明各折两行，按 10 行预留溢出 16px 触发滚动条），
  * 因此预算必须按实际列数折算。</p>
  */
+/** 单个字符在面板字符网格里占几列：中日韩文字与全角标点占 2 列，其余 1 列。 */
+function charWidth(ch: string): number {
+  const code = ch.codePointAt(0) ?? 0
+  const wide =
+    (code >= 0x1100 && code <= 0x115f) ||
+    (code >= 0x2e80 && code <= 0xa4cf) ||
+    (code >= 0xac00 && code <= 0xd7a3) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xfe30 && code <= 0xfe4f) ||
+    (code >= 0xff00 && code <= 0xff60) ||
+    (code >= 0xffe0 && code <= 0xffe6)
+  return wide ? 2 : 1
+}
+
 const captionRows = (text: string, columns: number): number => {
   if (columns <= 0) return 1
   let cells = 0
-  for (const ch of text) {
-    const code = ch.codePointAt(0) ?? 0
-    const wide =
-      (code >= 0x1100 && code <= 0x115f) ||
-      (code >= 0x2e80 && code <= 0xa4cf) ||
-      (code >= 0xac00 && code <= 0xd7a3) ||
-      (code >= 0xf900 && code <= 0xfaff) ||
-      (code >= 0xfe30 && code <= 0xfe4f) ||
-      (code >= 0xff00 && code <= 0xff60) ||
-      (code >= 0xffe0 && code <= 0xffe6)
-    cells += wide ? 2 : 1
-  }
+  for (const ch of text) cells += charWidth(ch)
   return Math.max(1, Math.ceil(cells / columns))
+}
+
+/** 按字符网格宽度把文本切成多行；标题时间线自己滚行，必须预折行。 */
+function wrapCells(text: string, columns: number): string[] {
+  const width = Math.max(1, columns)
+  const lines: string[] = []
+  let current = ''
+  let cells = 0
+  for (const ch of text) {
+    const w = charWidth(ch)
+    if (current && cells + w > width) {
+      lines.push(current)
+      current = ''
+      cells = 0
+    }
+    current += ch
+    cells += w
+  }
+  if (current) lines.push(current)
+  return lines.length > 0 ? lines : ['']
+}
+
+/** 标题时间线的时间：宽面板带日期，窄面板只到分钟。 */
+function titleClock(at: number, wide: boolean): string {
+  const date = new Date(at)
+  const pad = (value: number) => String(value).padStart(2, '0')
+  const clock = `${pad(date.getHours())}:${pad(date.getMinutes())}`
+  return wide ? `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${clock}` : clock
+}
+
+/** 完整标题去掉日期前缀后的摘要，用于“由「…」更新”。 */
+function titleBodyOf(title: string): string {
+  const index = title.indexOf('_')
+  return index >= 0 ? title.slice(index + 1) : title
 }
 /** 块条每行的绘制高度；比早期 10px 略松，行距由它自身撑开，不需要额外的行间 gap。 */
 const BAR_ROW_HEIGHT = 12
@@ -561,7 +616,8 @@ const SVG_LABEL_COLOR = '#5F6775'
  */
 function speedChartSvg(
   points: readonly number[],
-  color: string,
+  colors: readonly string[],
+  areaColor: string,
   fullScale: number,
   width = 560,
   height = 110,
@@ -579,11 +635,17 @@ function speedChartSvg(
   const stepX = innerW / (points.length - 1)
   const xOf = (index: number) => left + index * stepX
   const yOf = (value: number) => top + innerH - Math.min(1, Math.max(0, value) / max) * innerH
-  const coords = points.map((value, index) => `${xOf(index).toFixed(1)},${yOf(value).toFixed(1)}`)
+  const colorAt = (index: number) => colors[index] ?? areaColor
+  const pointsAt = points.map((value, index) => ({
+    value,
+    index,
+    x: xOf(index),
+    y: yOf(value),
+  }))
+  const coords = pointsAt.map(point => `${point.x.toFixed(1)},${point.y.toFixed(1)}`)
   const baseline = (top + innerH).toFixed(1)
-  const lastX = xOf(points.length - 1)
-  const lastY = yOf(points[points.length - 1] ?? 0)
-  const lastValue = points[points.length - 1] ?? 0
+  const lastPoint = pointsAt[pointsAt.length - 1] ?? { x: left, y: top, value: 0 }
+  const lastColor = colorAt(points.length - 1)
   const grid = [0, 0.5, 1]
     .map(ratio => {
       const gy = top + innerH - ratio * innerH
@@ -591,13 +653,33 @@ function speedChartSvg(
       return `<line x1="${left}" y1="${gy.toFixed(1)}" x2="${width - right}" y2="${gy.toFixed(1)}" stroke="rgba(127,127,127,0.22)" stroke-width="1" stroke-dasharray="3 4"/><text x="${left - 6}" y="${(gy + 5).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="12" fill="${SVG_LABEL_COLOR}">${label}</text>`
     })
     .join('')
-  const areaPath = `M${left},${baseline} ${coords.map(coord => `L${coord}`).join(' ')} L${lastX.toFixed(1)},${baseline} Z`
-  const dots = points
-    .map((value, index) => `<circle cx="${xOf(index).toFixed(1)}" cy="${yOf(value).toFixed(1)}" r="2" fill="${color}"/>`)
+  const areaPath = `M${left},${baseline} ${coords.map(coord => `L${coord}`).join(' ')} L${lastPoint.x.toFixed(1)},${baseline} Z`
+  // 折线逐段分档：每段用右端点的档位色，圆点同色，跨过档位阈值时颜色在点处切换。
+  const segmentLines = pointsAt
+    .slice(1)
+    .map((point, index) => {
+      const previous = pointsAt[index]
+      if (!previous) return ''
+      return `<line x1="${previous.x.toFixed(1)}" y1="${previous.y.toFixed(1)}" x2="${point.x.toFixed(1)}" y2="${point.y.toFixed(1)}" stroke="${colorAt(point.index)}" stroke-width="2.4" stroke-linecap="round"/>`
+    })
     .join('')
-  const labelX = Math.min(width - right, lastX + 8)
+  // 柔光：同一条折线加粗、低透明度铺底，兼容不支持 filter 的宿主。
+  const glowLines = pointsAt
+    .slice(1)
+    .map((point, index) => {
+      const previous = pointsAt[index]
+      if (!previous) return ''
+      return `<line x1="${previous.x.toFixed(1)}" y1="${previous.y.toFixed(1)}" x2="${point.x.toFixed(1)}" y2="${point.y.toFixed(1)}" stroke="${colorAt(point.index)}" stroke-width="7" stroke-linecap="round"/>`
+    })
+    .join('')
+  const dots = pointsAt
+    .map(point => `<circle cx="${point.x.toFixed(1)}" cy="${point.y.toFixed(1)}" r="2" fill="${colorAt(point.index)}"/>`)
+    .join('')
+  const labelX = Math.min(width - right, lastPoint.x + 8)
+  // 流动高光：白色短划线沿折线循环，SMIL 在 SVG 内自行播放，宿主无需逐帧重绘。
+  const pulse = `<polyline points="${coords.join(' ')}" fill="none" stroke="rgba(255,255,255,0.88)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="12 122"><animate attributeName="stroke-dashoffset" from="0" to="-134" dur="2.8s" repeatCount="indefinite"/></polyline>`
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">${grid}<path d="${areaPath}" fill="${hexToRgba(color, 0.16)}"/><polyline points="${coords.join(' ')}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>${dots}<circle cx="${lastX.toFixed(1)}" cy="${lastY.toFixed(1)}" r="4" fill="${color}" stroke="${hexToRgba(color, 0.3)}" stroke-width="5"/><text x="${labelX.toFixed(1)}" y="${(lastY - 10).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="13" fill="${color}">${lastValue.toFixed(1)}</text></svg>`
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">${grid}<path d="${areaPath}" fill="${hexToRgba(areaColor, 0.16)}"/><g opacity="0.16">${glowLines}</g>${segmentLines}${pulse}${dots}<circle cx="${lastPoint.x.toFixed(1)}" cy="${lastPoint.y.toFixed(1)}" r="4" fill="${lastColor}" stroke="${hexToRgba(lastColor, 0.3)}" stroke-width="5"/><text x="${labelX.toFixed(1)}" y="${(lastPoint.y - 10).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="13" fill="${lastColor}">${lastPoint.value.toFixed(1)}</text></svg>`
 }
 
 /**
@@ -1023,12 +1105,14 @@ const TITLE_CONTEXT_MESSAGES = 16
 const TITLE_CONTEXT_ROUNDS = 3
 /** 单条消息送入模型的字符上限：长回复只保留结论，避免挤占提炼上下文。 */
 const TITLE_MESSAGE_LIMIT = 600
-/** 首条消息提交时同步提炼的等待上限（毫秒）：超时放弃，不阻塞本次提交。 */
-const TITLE_FIRST_TIMEOUT_MS = 4000
-/** 后台刷新的等待上限（毫秒）：不阻塞任何用户操作，超时保留原标题。 */
-const TITLE_REFRESH_TIMEOUT_MS = 15000
 /** 默认刷新间隔（轮）：每 3 轮主会话重新提炼一次。 */
 const DEFAULT_TITLE_REFRESH_TURNS = 3
+/** 标题里程碑上限：只保留当前会话最近 50 次变化。 */
+const TITLE_MILESTONE_LIMIT = 50
+/** 标题里程碑的跨会话存储键前缀；每个会话一份。 */
+const TITLE_HISTORY_STORE_KEY = 'title-history'
+/** 本地标题里程碑最多保留的会话数；$.store 是共享空间，必须限总量。 */
+const TITLE_HISTORY_STORE_KEEP = 10
 
 /**
  * 标题提炼的系统提示词。
@@ -1057,6 +1141,9 @@ let titleModel = ''
 let titleConfigIssue: string | null = null
 /** 进行中的后台提炼；同一时间只允许一次，避免连续轮次叠加模型调用。 */
 let titleRefreshTask: Promise<void> | null = null
+/** 标题时间线最近一次渲染的总行数与可视行数，供滚动钩子夹取偏移。 */
+let titleTimelineLineCount = 0
+let titleTimelineVisibleRows = 1
 
 /**
  * 按 userConfig 重建会话标题提炼配置。
@@ -1197,19 +1284,27 @@ function buildTitlePrompt(rows: readonly SessionMessage[], firstPrompt: string |
  * <p>模型来自 titleModel，留空时跟随当前会话模型；maxTokens 与 effort 都压到最低，
  * 标题只需要一句话。失败、被中断或输出被清洗为空时返回 null，不清空已有标题。</p>
  */
+/** 一次成功的标题提炼结果：摘要、实际模型与耗时，用于里程碑。 */
+type TitleDraft = {
+  body: string
+  model: string
+  durationMs: number
+}
+
 async function requestTitleBody(
   $: EngineInterface,
   prompt: string,
-  timeoutMs: number,
-): Promise<string | null> {
+): Promise<TitleDraft | null> {
+  const startedAt = await $.clock.now()
   const model = titleModel || (await $.session.model())
+  // 沿用提示词增强已验证的调用形状（medium + 256 tokens），避免自定义网关
+  // 拒绝低 effort 或小 maxTokens。
   const result = await $.model.complete({
     model,
     system: TITLE_SYSTEM_PROMPT,
     prompt,
-    maxTokens: 64,
-    effort: 'low',
-    timeoutMs,
+    maxTokens: 256,
+    effort: 'medium',
   })
   if (!result.isAnswered) {
     $.ui.log(`usage-toolbar: 标题提炼未返回文本 ${result.reason}`, { to: 'debug' })
@@ -1220,17 +1315,17 @@ async function requestTitleBody(
     $.ui.log('usage-toolbar: 标题提炼结果为空', { to: 'debug' })
     return null
   }
-  return body
+  return { body, model, durationMs: Math.max(0, (await $.clock.now()) - startedAt) }
 }
 
 /**
  * 后台重提炼当前会话的标题，结果写入会话状态，等下一次提交消息时应用。
  *
  * <p>数据来源：最近 3 轮对话（$.session.messages({ last })）与会话首条消息；结果
- * 去向：titleState，由 classic.UserPromptSubmit 钩子写入宿主标题。模型调用失败、
- * 被中断或输出为空时保留原标题，只记调试日志。</p>
+ * 去向：titleState 与 titleHistory，由设置钩子写入宿主标题。模型调用失败、被中断
+ * 或输出为空时保留原标题，只记调试日志。</p>
  */
-async function refreshSessionTitle($: EngineInterface): Promise<void> {
+async function refreshSessionTitle($: EngineInterface, turns: number): Promise<void> {
   const rows = await $.session.messages({ last: TITLE_CONTEXT_MESSAGES })
   if (!Array.isArray(rows) || rows.length === 0) {
     $.ui.log('usage-toolbar: 标题刷新跳过：读不到最近消息', { to: 'debug' })
@@ -1245,20 +1340,138 @@ async function refreshSessionTitle($: EngineInterface): Promise<void> {
     $.ui.log('usage-toolbar: 标题刷新跳过：最近消息里没有用户发言', { to: 'debug' })
     return
   }
-  const body = await requestTitleBody($, prompt, TITLE_REFRESH_TIMEOUT_MS)
-  if (!body) return
+  const draft = await requestTitleBody($, prompt)
+  if (!draft) return
 
   const now = await $.clock.now()
   const prefix = previous?.prefix || titleDatePrefix(now)
-  const title = composeSessionTitle(prefix, body)
+  const title = composeSessionTitle(prefix, draft.body)
+  // 里程碑以历史最后一条为准：标题没变不重复记录；历史为空时补一条基线，
+  // 让升级前已有标题的会话也能在时间线上看到当前标题。
+  const history = await read($, titleHistory)
+  const last = history[history.length - 1]
+  if (last?.title !== title) {
+    await appendTitleMilestone($, {
+      at: now,
+      kind: turns <= 1 ? 'first' : 'refresh',
+      title,
+      previous: last?.title,
+      turn: turns,
+      model: draft.model,
+      durationMs: draft.durationMs,
+    })
+  }
   await update($, titleState, value => ({
     prefix,
-    body,
+    body: draft.body,
     title,
     generatedAt: now,
     firstPrompt: value?.firstPrompt ?? previous?.firstPrompt,
   }))
+  await writeTitleCache($, title)
   $.ui.log(`usage-toolbar: 会话标题已刷新 ${title}`, { to: 'debug' })
+}
+
+/**
+ * 把最新标题写到工作区缓存，供 UserPromptSubmit 设置钩子在下一次提交时读取。
+ *
+ * <p>宿主的 mod 函数钩子不执行 classic.UserPromptSubmit 的 sessionTitle，因此改用
+ * 插件自带的标准设置钩子：这里只负责落盘，title-command.js 负责读取并输出。缓存
+ * 放在会话工作目录下的 `.usage-title-cache/`，与钩子的 cwd 一致；写失败只记日志，
+ * 不影响标题状态。</p>
+ */
+async function writeTitleCache($: EngineInterface, title: string): Promise<void> {
+  try {
+    const sessionId = (await $.session.id()).replace(/[^A-Za-z0-9_-]/g, '')
+    if (!sessionId || !title) return
+    await $.fs.write(
+      `.usage-title-cache/${sessionId}.json`,
+      JSON.stringify({ title, updatedAt: Date.now() }),
+    )
+  } catch (error) {
+    $.ui.log(`usage-toolbar: 写标题缓存失败 ${String(error)}`, { to: 'debug' })
+  }
+}
+
+/** 判断跨会话存储里的一项是否仍是标题里程碑形状。 */
+function isTitleMilestone(value: unknown): value is TitleMilestone {
+  if (typeof value !== 'object' || value === null) return false
+  const item = value as Partial<TitleMilestone>
+  return (
+    typeof item.at === 'number' &&
+    typeof item.title === 'string' &&
+    (item.kind === 'first' || item.kind === 'refresh')
+  )
+}
+
+/**
+ * 追加一条标题里程碑并写入跨会话存储。
+ *
+ * <p>内存与存储同时更新：面板读内存立即重绘；存储按会话保存，应用重启后由
+ * loadTitleHistory 恢复。只保留最近 50 条，并按会话数裁剪 $.store 中的副本。</p>
+ */
+async function appendTitleMilestone($: EngineInterface, entry: TitleMilestone): Promise<void> {
+  let saved: TitleMilestone[] = []
+  await update($, titleHistory, list => {
+    saved = [...list, entry].slice(-TITLE_MILESTONE_LIMIT)
+    return saved
+  })
+  $.ui.invalidate('ui.render')
+  try {
+    const sessionId = await $.session.id()
+    await $.store.set(`${TITLE_HISTORY_STORE_KEY}:${sessionId}`, saved)
+    const keys = (await $.store.keys()).filter(key =>
+      key.startsWith(`${TITLE_HISTORY_STORE_KEY}:`),
+    )
+    const currentKey = `${TITLE_HISTORY_STORE_KEY}:${sessionId}`
+    const others = keys.filter(key => key !== currentKey)
+    const kept = new Set(others.slice(-(TITLE_HISTORY_STORE_KEEP - 1)))
+    for (const key of others) {
+      if (!kept.has(key)) await $.store.delete(key)
+    }
+  } catch (error) {
+    $.ui.log(`usage-toolbar: 保存标题里程碑失败 ${String(error)}`, { to: 'debug' })
+  }
+}
+
+/**
+ * 会话开始时恢复本会话的标题里程碑。
+ *
+ * <p>内存已有记录时跳过（热重载保留状态）；否则从 $.store 按会话 id 读取，
+ * 过滤掉旧形状无效的条目。</p>
+ */
+async function loadTitleHistory($: EngineInterface): Promise<void> {
+  try {
+    if ((await read($, titleHistory)).length > 0) return
+    const sessionId = await $.session.id()
+    const stored = await $.store.get(`${TITLE_HISTORY_STORE_KEY}:${sessionId}`)
+    if (!Array.isArray(stored)) return
+    const valid = stored.filter(isTitleMilestone).slice(-TITLE_MILESTONE_LIMIT)
+    if (valid.length === 0) return
+    await update($, titleHistory, () => valid)
+  } catch (error) {
+    $.ui.log(`usage-toolbar: 读取标题里程碑失败 ${String(error)}`, { to: 'debug' })
+  }
+}
+
+/**
+ * 读取设置钩子上次实际写入的标题。
+ *
+ * <p>钩子在读完缓存后把 appliedTitle 写回同一个文件；面板用它区分最新一条
+ * 里程碑是「当前」还是「待应用」。文件读不到（首次提交前、或工作区不可读）时
+ * 返回 null，视为尚未应用。</p>
+ */
+async function readAppliedTitle($: EngineInterface): Promise<string | null> {
+  try {
+    const sessionId = (await $.session.id()).replace(/[^A-Za-z0-9_-]/g, '')
+    if (!sessionId) return null
+    const cwd = await $.session.cwd()
+    const raw = await $.fs.read(`${cwd}/.usage-title-cache/${sessionId}.json`)
+    const parsed = JSON.parse(raw) as { appliedTitle?: unknown }
+    return typeof parsed.appliedTitle === 'string' ? parsed.appliedTitle : null
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -1275,7 +1488,7 @@ function scheduleTitleRefresh($: EngineInterface, turns: number): void {
       // 第一轮结束必定刷新一次：首轮标题只看到第一条消息，需要结合首个回复校正；
       // 之后按配置间隔刷新，避免每轮都付一次模型调用。
       if (current?.body && turns !== 1 && turns % titleRefreshTurns !== 0) return
-      await refreshSessionTitle($)
+      await refreshSessionTitle($, turns)
     } catch (error) {
       $.ui.log(`usage-toolbar: 标题刷新失败 ${String(error)}`, { to: 'debug' })
     } finally {
@@ -1285,35 +1498,15 @@ function scheduleTitleRefresh($: EngineInterface, turns: number): void {
 }
 
 /**
- * 临时诊断：把标题钩子的执行情况写到插件目录，确认当前加载的插件副本与钩子是否触发。
+ * 注册会话标题相关的经典钩子（兼容路径）。
  *
- * <p>仅用于本次运行时验证，文件位置还能区分插件是从工作区还是安装缓存加载；
- * 验证完成后与调用点一并删除。</p>
- */
-async function debugTitle($: EngineInterface, message: string): Promise<void> {
-  try {
-    await $.fs.write(
-      `${$.plugin.root}/.title-debug.log`,
-      `${new Date().toISOString()} ${message}\n`,
-    )
-  } catch (error) {
-    $.ui.log(`usage-toolbar: 标题诊断写入失败 ${String(error)}`, { to: 'debug' })
-  }
-}
-
-/**
- * 注册会话标题相关的经典钩子。
- *
- * <p>宿主只接受经典钩子返回的 sessionTitle：在用户提交消息时写入，桌面端再通过
- * 引擎的标题同步更新侧栏；用户手动重命名后标题来源变为用户，宿主不会再接受引擎
- * 标题，因此这里不额外判断重命名。首条消息提交时同步提炼一次，让标题在会话开始时
- * 就出现；之后使用轮次结束后的后台结果。斜杠命令不参与提炼。</p>
+ * <p>桌面宿主目前不会把 mod 的 classic.UserPromptSubmit 结果交给标题同步，
+ * 实际写入由插件自带的标准设置钩子 hooks/title-command.js 完成：后台刷新把标题
+ * 写到工作区缓存，设置钩子在用户提交消息时输出 sessionTitle。这里保留经典钩子，
+ * 在宿主支持时可以让标题更早写入，不依赖缓存文件。</p>
  */
 function registerTitleHooks(on: On): void {
   on('classic.UserPromptSubmit', async ($, e, next) => {
-    // TODO(2026-12-18) 临时诊断：确认经典钩子是否被宿主触发、当前加载的是哪个插件副本；
-    // 验证标题写入后删除本段与 debugTitle。
-    await debugTitle($, `hook 触发 current=${e.session_title ?? '-'} prompt=${(e.prompt ?? '').slice(0, 40)}`)
     const result = await next(e)
     if (!autoSessionTitle) return result
 
@@ -1332,6 +1525,7 @@ function registerTitleHooks(on: On): void {
       const firstPrompt = previous?.firstPrompt || (isOpening ? compactTitleMessage(promptText) : undefined)
 
       let body = previous?.body ?? ''
+      let draft: TitleDraft | null = null
       if (!body && previous === null && !promptText.startsWith('/')) {
         // 只在会话第一条消息上同步提炼：此时没有历史对话可读，只用这条消息让标题
         // 开局即出现。热重载或恢复会话时补读最近对话，避免只用当前消息。
@@ -1341,7 +1535,8 @@ function registerTitleHooks(on: On): void {
           Array.isArray(rows) ? lastTitleRounds(titleTextRows(rows), TITLE_CONTEXT_ROUNDS) : [],
           firstPrompt,
         )
-        body = (await requestTitleBody($, prompt, TITLE_FIRST_TIMEOUT_MS)) ?? ''
+        draft = await requestTitleBody($, prompt)
+        body = draft?.body ?? ''
       }
       if (!body) {
         // 没有摘要也要保存首条消息与日期前缀，供下一轮刷新使用。
@@ -1356,6 +1551,21 @@ function registerTitleHooks(on: On): void {
       }
 
       const title = composeSessionTitle(prefix, body)
+      if (draft) {
+        const history = await read($, titleHistory)
+        const last = history[history.length - 1]
+        if (last?.title !== title) {
+          await appendTitleMilestone($, {
+            at: now,
+            kind: 'first',
+            title,
+            previous: last?.title,
+            turn: Math.max(1, turns),
+            model: draft.model,
+            durationMs: draft.durationMs,
+          })
+        }
+      }
       await update($, titleState, () => ({
         prefix,
         body,
@@ -1363,12 +1573,11 @@ function registerTitleHooks(on: On): void {
         generatedAt: now,
         firstPrompt,
       }))
-      await debugTitle($, `hook 写入 title=${title}`)
-      // 标题在提交时写入；桌面端会把它当作引擎上报的自动标题采纳。
+      await writeTitleCache($, title)
+      // 宿主支持经典钩子时，标题在提交时直接写入；否则由设置钩子读取缓存写入。
       return { ...result, sessionTitle: title }
     } catch (error) {
       // 标题是附加能力：提炼或状态写入失败时放行原提交，不影响用户消息进入会话。
-      await debugTitle($, `hook 异常 ${String(error)}`)
       $.ui.log(`usage-toolbar: 会话标题写入失败 ${String(error)}`, { to: 'debug' })
       return result
     }
@@ -2635,6 +2844,11 @@ function registerUi(on: On): void {
     scheduleEmptyRestore($, list, sum)
     const maps = await read($, agentTotals)
     const allRecords = await read($, enhanceRecords)
+    const titleMilestones = await read($, titleHistory)
+    const titleSnapshot = await read($, titleState)
+    const titleScrollValue = await read($, titleScroll)
+    // 只有标题页签需要读钩子上次实际写入的标题；其他视图不付这次文件读取。
+    const appliedTitle = current === 'title' ? await readAppliedTitle($) : null
 
     let usage: SessionUsage | null = null
     try {
@@ -2667,6 +2881,8 @@ function registerUi(on: On): void {
         onPress={() => {
           void (async () => {
             await update($, view, () => id)
+            // 进入标题页签默认贴底，先看到最新的标题与待应用节点。
+            if (id === 'title') await update($, titleScroll, () => -1)
             // 切页签即视为取消两种危险确认，避免回到原页签时停留在确认步骤。
             await update($, resetConfirming, () => false)
             await update($, clearConfirming, () => false)
@@ -2868,16 +3084,23 @@ function registerUi(on: On): void {
       const chartHeight = showsCharts
         ? Math.min(300, Math.max(CHART_MIN_PX, Math.round(svgTotal * 0.4)))
         : 0
+      const barColors = points.map(p => speedColor(p.tps) ?? '#17C964')
       const chartSvg =
         showsCharts && chartHeight > 0
-          ? speedChartSvg(trend, level.color ?? '#17C964', barFullScale, chartWidth, chartHeight)
+          ? speedChartSvg(
+              trend,
+              barColors,
+              level.color ?? '#17C964',
+              barFullScale,
+              chartWidth,
+              chartHeight,
+            )
           : ''
       // 宽面板柱状图：与折线图共用同一份高度预算，柱高与柱色同按配置满格刻度，
       // 与块条口径一致，保证同一读数在三处占据同一比例。
       const barsHeight = showsCharts
         ? Math.min(460, Math.max(BARS_MIN_PX, Math.round(svgTotal * 0.6)))
         : 0
-      const barColors = points.map(p => speedColor(p.tps) ?? '#17C964')
       const barsSvg =
         showsCharts && barsHeight > 0
           ? speedBarsSvg(trend, barColors, barFullScale, chartWidth, barsHeight)
@@ -2907,7 +3130,8 @@ function registerUi(on: On): void {
             <Text color={level.color} size="caption">{level.label}</Text>
             <Text dimColor size="caption">· {model}</Text>
           </Box>
-          {/* 趋势折线：网格与刻度中性灰，折线与面积用平均速度的统一色；无数据时不绘制。
+          {/* 趋势折线：网格与刻度中性灰，折线逐点按档位色、面积用平均色做柔和底色，
+              叠加 SVG 内部的流动高光；无数据时不绘制。
               标题与说明各占一行，读者不用猜这张图看什么。 */}
           {chartSvg !== '' && SvgTag !== null && (
             <Box flexDirection="column">
@@ -3576,19 +3800,142 @@ function registerUi(on: On): void {
       )
     }
 
+    const titleView = () => {
+      /**
+       * 时间线的一行：marker 是圆点或竖向轨道，text 是右侧内容。
+       * 颜色只给实心圆点，文字用 dim/粗体表达层级。
+       */
+      type TimelineLine = {
+        marker: string
+        color?: string
+        text: string
+        bold?: boolean
+        dim?: boolean
+      }
+
+      const wide = e.props.bodyColumns >= 48
+      const contentColumns = Math.max(8, e.props.bodyColumns - 2)
+      const lines: TimelineLine[] = []
+
+      if (titleMilestones.length === 0 && titleSnapshot?.title) {
+        // 热重载后历史尚未写入、但标题状态还在：先展示当前标题，等下一次提炼补记录。
+        lines.push({
+          marker: '●',
+          color: '#17C964',
+          text: `${titleClock(titleSnapshot.generatedAt, wide)} · 当前`,
+          dim: true,
+        })
+        for (const text of wrapCells(titleSnapshot.title, contentColumns)) {
+          lines.push({ marker: '│', text, bold: true })
+        }
+        lines.push({ marker: '│', text: '等待下一次提炼', dim: true })
+        lines.push({ marker: '│', text: '', dim: true })
+      } else if (titleMilestones.length === 0) {
+        // 空状态只留标题行和触发说明，不再叠一行页脚：三行说同一件事，窄面板里最挤。
+        lines.push({ marker: '○', text: '暂无标题记录' })
+        lines.push({ marker: '│', text: '发送消息后自动提炼', dim: true })
+      } else {
+        titleMilestones.forEach((item, index) => {
+          const isLast = index === titleMilestones.length - 1
+          // 设置钩子未写回 appliedTitle 时，最新一条仍是待应用状态。
+          const pending = isLast && (appliedTitle === null || appliedTitle !== item.title)
+          const label = item.kind === 'first' ? '首轮' : `第${item.turn}轮刷新`
+          const meta = [titleClock(item.at, wide), label]
+          if (isLast) meta.push(pending ? '待应用' : '当前')
+          if (wide && item.model) meta.push(modelLabel(item.model))
+          lines.push({
+            marker: pending ? '○' : '●',
+            color: pending ? undefined : '#17C964',
+            text: clip(meta.join(' · '), contentColumns),
+            dim: true,
+          })
+          for (const text of wrapCells(item.title, contentColumns)) {
+            lines.push({ marker: '│', text, bold: true })
+          }
+          const desc = item.previous
+            ? `由「${titleBodyOf(item.previous)}」更新 · ${(item.durationMs / 1000).toFixed(1)}s`
+            : `首次提炼 · ${(item.durationMs / 1000).toFixed(1)}s`
+          for (const text of wrapCells(desc, contentColumns)) {
+            lines.push({ marker: '│', text, dim: true })
+          }
+          lines.push({ marker: '│', text: '', dim: true })
+        })
+      }
+
+      // 页脚只在有内容时占一行：空状态自己已经说明触发方式，再补一行脚注只是重复；
+      // 有记录时页脚承担滚动提示，必须留着。先定页脚有无，再算可见行数，避免循环依赖。
+      const hasFooter = !autoSessionTitle || titleMilestones.length > 0
+      const visible = Math.max(1, e.props.scroll.bodyRows - (hasFooter ? 1 : 0))
+      const maxOffset = Math.max(0, lines.length - visible)
+      const offset =
+        titleScrollValue < 0
+          ? maxOffset
+          : Math.min(Math.max(0, titleScrollValue), maxOffset)
+      titleTimelineLineCount = lines.length
+      titleTimelineVisibleRows = visible
+      const shown = lines.slice(offset, offset + visible)
+      const footer = !autoSessionTitle
+        ? '自动提炼已关闭 · 历史记录保留'
+        : titleMilestones.length === 0
+          ? ''
+          : `共 ${titleMilestones.length} 次 · ${maxOffset > 0 ? '滚轮/↑↓ 浏览' : '最新在下'}`
+
+      if (e.props.placement === 'widget') {
+        const latest = titleMilestones[titleMilestones.length - 1]
+        return (
+          <Box flexDirection="column">
+            <Text weight="bold">
+              {latest?.title ?? titleSnapshot?.title ?? '尚未生成标题'}
+            </Text>
+            <Text dimColor size="caption">
+              共 {titleMilestones.length} 次变化
+            </Text>
+          </Box>
+        )
+      }
+
+      return (
+        <Box flexDirection="column">
+          {shown.map((line, index) => (
+            <Box key={`title-line-${index}`} flexDirection="row">
+              <Text color={line.color} dimColor={line.color === undefined}>
+                {line.marker}
+              </Text>
+              <Text dimColor={line.dim} weight={line.bold ? 'bold' : undefined}>
+                {` ${line.text}`}
+              </Text>
+            </Box>
+          ))}
+          {footer ? (
+            <Text dimColor size="caption">
+              {footer}
+            </Text>
+          ) : null}
+        </Box>
+      )
+    }
+
+    // 页签行与内容之间的留白：高面板（16 行以上）用两行，把页签、标题行与页脚拉开；
+    // 矮面板（小窗口、widget）保持一行，先把行数留给内容。宿主只给行数，没有像素换算。
+    const headerGap = (e.props.scroll?.bodyRows ?? 0) >= 16 ? 2 : 1
+
     return (
-      <Box flexDirection="column" gap={1}>
-        {/* 页签行：四个页签靠左，速度视图的宽/窄切换按钮靠最右——显式面板宽度加弹性
-            占位把按钮推到最右。按钮用双向箭头 ↔ 表示来回切换：宿主字体没有 toggle
-            开关字形，按钮内也只接受文字，箭头是语义最接近的切换符号。plain 去掉终端
-            chrome，dimColor 让图标安静，悬停或聚焦时恢复全亮；按钮只在速度页签、
-            双视图切换模式下出现。 */}
-        <Box flexDirection="row" width={e.props.bodyColumns} gap={1}>
-          {tab('speed', '速度')}
-          {tab('enhance', '增强')}
-          {tab('session', '会话')}
-          {tab('agents', '代理')}
-          <Box flexGrow={1} />
+      <Box flexDirection="column" gap={headerGap}>
+        {/* 页签行：五个页签靠左，速度视图的宽/窄切换按钮靠最右。页签先放进一层可换行、
+            可收缩的内层容器：按钮带宿主原生内边距，窄面板一行放不下五个时，最后一个会被
+            裁到可视区外（连当前选中态都看不到）；换行后最多多占一行，五个页签始终完整。
+            内层容器撑满切换按钮之外的宽度，宽面板仍是一行、按钮贴右。按钮用双向箭头 ↔
+            表示来回切换：宿主字体没有 toggle 开关字形，按钮内也只接受文字，箭头是语义
+            最接近的切换符号。plain 去掉终端 chrome，dimColor 让图标安静，悬停或聚焦时
+            恢复全亮；按钮只在速度页签、双视图切换模式下出现。 */}
+        <Box flexDirection="row" width={e.props.bodyColumns} gap={1} alignItems="flex-start">
+          <Box flexDirection="row" flexWrap="wrap" flexGrow={1} flexShrink={1} gap={1}>
+            {tab('speed', '速度')}
+            {tab('enhance', '增强')}
+            {tab('session', '会话')}
+            {tab('agents', '代理')}
+            {tab('title', '标题')}
+          </Box>
           {canToggleView && (
             <Button
               key="toggle-speed-view"
@@ -3605,8 +3952,50 @@ function registerUi(on: On): void {
         {current === 'enhance' && enhanceView()}
         {current === 'session' && sessionView()}
         {current === 'agents' && agentsView()}
+        {current === 'title' && titleView()}
       </Box>
     )
+  })
+
+  // 标题时间线自己滚数据窗口：树高固定，页脚不参与偏移，表头不会滚走。
+  on('ui.scroll', { requestId: PANE_ID }, async ($, e, next) => {
+    if ((await read($, view)) !== 'title') return next(e)
+    const max = Math.max(0, titleTimelineLineCount - titleTimelineVisibleRows)
+    const current = await read($, titleScroll)
+    const base = current < 0 ? max : Math.min(Math.max(0, current), max)
+    const offset = Math.min(max, Math.max(0, base + e.by))
+    await update($, titleScroll, () => (offset >= max ? -1 : offset))
+    $.ui.invalidate('ui.render')
+    return {}
+  })
+
+  on('ui.key', { component: 'Pane', requestId: PANE_ID }, async ($, e, next) => {
+    if ((await read($, view)) !== 'title') return next(e)
+    const action = e.action
+    const max = Math.max(0, titleTimelineLineCount - titleTimelineVisibleRows)
+    let delta: number | null = null
+    if (action === 'pane:scrollUp') delta = -1
+    else if (action === 'pane:scrollDown') delta = 1
+    else if (action === 'pane:pageUp') delta = -titleTimelineVisibleRows
+    else if (action === 'pane:pageDown') delta = titleTimelineVisibleRows
+    else if (action === 'pane:top') {
+      await update($, titleScroll, () => 0)
+      $.ui.invalidate('ui.render')
+      return {}
+    } else if (action === 'pane:bottom') {
+      await update($, titleScroll, () => -1)
+      $.ui.invalidate('ui.render')
+      return {}
+    } else {
+      return next(e)
+    }
+
+    const current = await read($, titleScroll)
+    const base = current < 0 ? max : Math.min(Math.max(0, current), max)
+    const offset = Math.min(max, Math.max(0, base + delta))
+    await update($, titleScroll, () => (offset >= max ? -1 : offset))
+    $.ui.invalidate('ui.render')
+    return {}
   })
 }
 
@@ -3662,6 +4051,7 @@ export const register: Register = (on, options) => {
   // 用量统计不在这里重置：热重载保留状态，应用重启后由 loadHistory 末尾的回填恢复。
   on('session.start', async ($, e, next) => {
     await loadRecords($)
+    await loadTitleHistory($)
     // 阈值配置无效时已回退默认值，这里补一条调试日志便于定位。
     if (latencyConfigIssue) {
       $.ui.log(`usage-toolbar: ${latencyConfigIssue}`, { to: 'debug' })
