@@ -1,7 +1,7 @@
 {
   "name": "usage-toolbar",
   "displayName": "Usage Toolbar",
-  "version": "0.2.93",
+  "version": "0.2.99",
   "description": "Claude Desktop 用量与提示词增强：实时生成速度、首字延迟、会话累计、子代理统计、上下文水位与提示词改写。",
   "author": { "name": "蔡熙贝" },
   "license": "MIT",
@@ -10,20 +10,26 @@
     "latencyTealMaxSec": {
       "type": "number",
       "title": "延迟青色上限（秒）",
-      "description": "平均首字延迟（发出请求到首个输出块到达）低于该值为青色。只改变面板「平均延迟」的颜色，不影响数值与统计。默认 2，留空或填非正数按默认值处理。",
+      "description": "平均首字延迟（发出请求到首个输出块到达）低于该值为青色。同一套五档颜色也用于首字耗时折线；只改变颜色，不影响数值与统计。默认 2，留空或填非正数按默认值处理。",
       "default": 2
     },
     "latencyGreenMaxSec": {
       "type": "number",
       "title": "延迟绿色上限（秒）",
-      "description": "平均延迟不低于青色上限、且低于该值为绿色。须大于青色上限；三项未严格递增时整体回退默认 2/4/8。默认 4。",
+      "description": "平均延迟不低于青色上限、且低于该值为绿色。须大于青色上限；四个阈值未严格递增时整体回退默认 2/4/8/12。默认 4。",
       "default": 4
     },
     "latencyYellowMaxSec": {
       "type": "number",
       "title": "延迟黄色上限（秒）",
-      "description": "平均延迟不低于绿色上限、且低于该值为黄色；达到或超过该值为红色告警。须大于绿色上限。改动在插件重新加载后生效。默认 8。",
+      "description": "平均延迟不低于绿色上限、且低于该值为黄色；达到或超过橙色上限为红色告警。须大于绿色上限。改动在插件重新加载后生效。默认 8。",
       "default": 8
+    },
+    "latencyOrangeMaxSec": {
+      "type": "number",
+      "title": "延迟橙色上限（秒）",
+      "description": "平均延迟不低于黄色上限、且低于该值为橙色；达到或超过该值为红色告警。须大于黄色上限。与青/绿/黄上限共同构成五档延迟分级。改动在插件重新加载后生效。默认 12。",
+      "default": 12
     },
     "barFullScaleTps": {
       "type": "number",

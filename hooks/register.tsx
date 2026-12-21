@@ -476,7 +476,7 @@ function tpsLabel(tps: number | null): string {
 }
 
 /**
- * 首字耗时图的分档色板：红=差、黄=偏慢、绿=良好、青=最佳。
+ * 首字耗时图的五档色板：青=最佳、绿=良好、黄=偏慢、橙=慢、红=差。
  *
  * <p>宿主的文本语义色（{@code warning}/{@code error}）不能写进 SVG 的 fill/stroke，
  * 这里存十六进制。速度图使用自己的红→橙→绿→蓝→紫 5 档色板（见
@@ -486,6 +486,7 @@ const TIER_HEX_COLORS = {
   teal: '#2C8F87',
   green: '#3AAC85',
   yellow: '#F5A524',
+  orange: '#EF6C00',
   red: '#E5484D',
 } as const
 
@@ -620,14 +621,35 @@ type LineChartPoint = {
   y: number
 }
 
+/** 流星高光的一层描边：短划偏移量（px）、线宽与不透明度。 */
+type MeteorLayer = {
+  offset: number
+  width: number
+  opacity: number
+}
+
+/**
+ * 一个连续段上的流星：整段路径、长度、跑完一轮的周期，以及光晕颜色的关键帧。
+ *
+ * <p>{@code colors} 记录「流到该段时用哪个档位色」：{@code at} 是该段起点在整段
+ * 路径上的长度占比（0–1），与亮头位置同步。光晕随流星所经档位渐变，经过跨档点
+ * 时颜色换成折线在该点的档位色，不会出现一颗绿流星飘在黄色折线上。</p>
+ */
+type MeteorRun = {
+  coords: string
+  runLength: number
+  duration: number
+  colors: ReadonlyArray<{ readonly at: number; readonly color: string }>
+}
+
 /**
  * 生成共享折线图 SVG：网格、逐段分档的半透明面积、逐段折线、柔光、流动高光、
  * 数据点与最新值标注。
  *
  * <p>输出速度趋势与首字耗时共用这一个渲染器，两张图的视觉语言完全一致；差异只在
  * 纵轴口径、满格刻度与数值文本，由调用方传入的格式化函数决定。只使用基础图元
- * （line / polyline / path / circle / text），不引入渐变、滤镜或脚本，桌面端可以
- * 按静态图片光栅化；网格与刻度统一用中性灰，档位色只用于折线、数据点、面积与最新值。</p>
+ * （line / polyline / path / circle / text）与 SMIL 动画，不引入渐变与脚本；高斯光晕
+ * 依赖一层 {@code feGaussianBlur}，宿主若丢弃滤镜，仍有同色叠层描边兜底。</p>
  *
  * <p>面积按折线的每一段分区填充：每段用右端点的档位色、同一透明度铺到底部基线，
  * 面积颜色与折线、圆点同源，跨过阈值时在数据点处换色；不使用渐变，颜色变化就是
@@ -637,9 +659,13 @@ type LineChartPoint = {
  * 从最右侧样本向左隔点标注，保证相邻标签不互相压住；最新样本由末端大号标签承担，
  * 不再重复小标签。</p>
  *
- * <p>流动高光按段独立播放：白色短划线在每段上循环，周期由调用方传入的
- * {@code flowDuration} 按该段数值决定。速度图读数值越大流得越快（越快越短），
- * 首字图读数值越大流得越慢（耗时越长越慢），流速与颜色表达同一个量。</p>
+ * <p>流动高光是流星形状：档位色光晕经一层高斯模糊铺开，中间是一个 7px 的白色亮头，
+ * 后面跟三条逐级变淡的拖尾；每一层同速从段首跑到段尾后循环反复，任一时刻只有一颗。
+ * 光晕颜色按流星所经档位切换，在跨档点与折线同步换色；模糊只加在每个连续段的
+ * 两层滤镜组上，不逐层建滤镜。滤镜外还保留两层同色描边，宿主丢弃滤镜时退化为色晕。</p>
+ *
+ * <p>周期由调用方传入的 {@code flowDuration} 按段内各分段的长度加权平均——
+ * 速度图读数值越大流得越快，首字图读数值越大流得越慢。</p>
  *
  * <p>缺失样本（null）把折线切成多段：面积、柔光、流动高光与实线折线都按连续段
  * 分别绘制；缺口两侧的有效样本用灰色虚线相连，虚线表示插值、不是实测值。每个缺失
@@ -766,25 +792,94 @@ function lineChartSvg(
         .join(''),
     )
     .join('')
-  // 流动高光按「段」独立播放：每段一条白色短划线，dur 由调用方按该段的档位给出。
-// 速度图越快流得越快、首字图耗时越高流得越慢，颜色与流速表达同一个量。
-  const pulses = lineRuns
-    .map(item =>
-      item
-        .slice(1)
-        .map((point, index) => {
-          const previous = item[index]
-          if (!previous) return ''
-          const length = Math.hypot(point.x - previous.x, point.y - previous.y)
-          if (length < 4) return ''
-          // 短划长度随段长缩放，间隔取段长本身：任一时刻只有一小段高光在流。
-          const dash = Math.max(6, Math.min(18, length * 0.35))
-          const travel = dash + length
-          const duration = flowDuration(point.value)
-          return `<line x1="${previous.x.toFixed(1)}" y1="${previous.y.toFixed(1)}" x2="${point.x.toFixed(1)}" y2="${point.y.toFixed(1)}" stroke="rgba(255,255,255,0.88)" stroke-width="2" stroke-linecap="round" stroke-dasharray="${dash.toFixed(1)} ${length.toFixed(1)}"><animate attributeName="stroke-dashoffset" from="0" to="${(-travel).toFixed(1)}" dur="${duration.toFixed(2)}s" repeatCount="indefinite"/></line>`
-        })
-        .join(''),
-    )
+  // 流动高光：每个连续段只有一颗流星，从段首跑到段尾后循环反复；间隔取整段长度，
+  // 保证任一时刻只有一颗在流。周期取段内各分段的长度加权平均：同一段里跨档时用
+  // 整段的平均节奏，不再一段上同时亮起多颗。
+  const meteorRuns: MeteorRun[] = []
+  for (const item of lineRuns) {
+    const lengths: number[] = []
+    let runLength = 0
+    let weightedDuration = 0
+    for (let index = 1; index < item.length; index += 1) {
+      const previous = item[index - 1]
+      const point = item[index]
+      if (!previous || !point) {
+        lengths.push(0)
+        continue
+      }
+      const length = Math.hypot(point.x - previous.x, point.y - previous.y)
+      lengths.push(length)
+      runLength += length
+      weightedDuration += flowDuration(point.value) * length
+    }
+    const first = item[0]
+    // 段短于 4px 时流星会挤成一点，只保留折线与圆点，不画看不清的光。
+    if (!first || item.length < 2 || runLength < 4) continue
+    // 光晕关键帧：每段起点记录该段（右端点）的档位色，相邻同色合并；末端必须补到 1，
+    // 否则 SMIL 会把整组 keyTimes 判为非法而丢弃，颜色退化成静态色。
+    const colors: { at: number; color: string }[] = []
+    let travelled = 0
+    for (let index = 1; index < item.length; index += 1) {
+      const point = item[index]
+      if (!point) continue
+      const color = colorAt(point.index)
+      if (colors[colors.length - 1]?.color !== color) {
+        colors.push({ at: travelled / runLength, color })
+      }
+      travelled += lengths[index - 1] ?? 0
+    }
+    // 末端补一个同色关键帧到 1：颜色按 discrete 切换，最后一段必须显式延续到段尾；
+    // 若把跨档点直接拉到 1，颜色会在整段里渐变，与流星所经的档位对不上。
+    const lastStop = colors[colors.length - 1]
+    if (lastStop && lastStop.at < 1) colors.push({ at: 1, color: lastStop.color })
+    meteorRuns.push({
+      coords: item.map(point => `${point.x.toFixed(1)},${point.y.toFixed(1)}`).join(' '),
+      runLength,
+      duration: weightedDuration / runLength,
+      colors,
+    })
+  }
+  // 亮头长 7px；同一颗流星的各层只靠偏移错开头长、速度相同，跑完「短划 + 整段」正好循环。
+  // 光晕颜色走 stroke 关键帧：SMIL 按路径进度插值，流星跨档时颜色按所经档位切换；
+  // 透明度放在 stroke-opacity，避免被 stroke 动画重置成不透明。
+  const headDash = 7
+  const meteorLine = (run: MeteorRun, layer: MeteorLayer, stroke: string, tinted = false) => {
+    const tint = tinted && new Set(run.colors.map(stop => stop.color)).size >= 2
+      ? `<animate attributeName="stroke" values="${run.colors.map(stop => stop.color).join(';')}" keyTimes="${run.colors.map(stop => stop.at.toFixed(4)).join(';')}" calcMode="discrete" dur="${run.duration.toFixed(2)}s" repeatCount="indefinite"/>`
+      : ''
+    return `<polyline points="${run.coords}" fill="none" stroke="${stroke}" stroke-opacity="${layer.opacity}" stroke-width="${layer.width}" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="${headDash} ${run.runLength.toFixed(1)}">${tint}<animate attributeName="stroke-dashoffset" from="${layer.offset}" to="${(layer.offset - headDash - run.runLength).toFixed(1)}" dur="${run.duration.toFixed(2)}s" repeatCount="indefinite"/></polyline>`
+  }
+  // 光晕四层：线宽从 20px 收到 7px、不透明度先升后降，同一层滤镜把四个档糊成连续的光。
+  // 亮头与拖尾用白色：有色光晕开道，亮头才有「发光点」的观感；拖尾逐级变淡收出彗星尾。
+  const glowLayers: MeteorLayer[] = [
+    { offset: 0, width: 20, opacity: 0.3 },
+    { offset: 0, width: 14, opacity: 0.48 },
+    { offset: headDash, width: 10, opacity: 0.34 },
+    { offset: headDash * 2, width: 7, opacity: 0.2 },
+  ]
+  const coreLayers: MeteorLayer[] = [
+    { offset: 0, width: 3.2, opacity: 0.95 },
+    { offset: headDash, width: 3, opacity: 0.5 },
+  ]
+  const tailLayers: MeteorLayer[] = [
+    { offset: headDash * 2, width: 2.6, opacity: 0.3 },
+    { offset: headDash * 3, width: 2.2, opacity: 0.16 },
+    { offset: headDash * 4, width: 1.9, opacity: 0.08 },
+  ]
+  // 每个连续段一层滤镜组：逐层建滤镜会让每个动画层各占一张离屏画布，多段时开销翻倍。
+  // 滤镜外再补两层不模糊的同色描边：宿主若丢弃 filter，画面退化成语义相同的色晕。
+  const pulseGlow = meteorRuns
+    .map(run => {
+      const glow = (layer: MeteorLayer) => meteorLine(run, layer, run.colors[0]?.color ?? '#3AAC85', true)
+      const halo = `<g filter="url(#utbGlow)">${glowLayers.map(glow).join('')}</g>`
+      return `${halo}${glow({ offset: 0, width: 12, opacity: 0.16 })}${glow({ offset: headDash, width: 9, opacity: 0.1 })}`
+    })
+    .join('')
+  const pulseCore = meteorRuns
+    .map(run => {
+      const white = (layer: MeteorLayer) => meteorLine(run, layer, '#FFFFFF')
+      return `${coreLayers.map(white).join('')}<g filter="url(#utbTail)">${tailLayers.map(white).join('')}</g>`
+    })
     .join('')
   const dots = points
     .map(point =>
@@ -825,35 +920,37 @@ function lineChartSvg(
     .join('')
   const lastColor = colorAt(last.index)
   const labelX = Math.min(width - right, last.x + 8)
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">${gapBands}${grid}${areas}<g opacity="0.16">${glowLines}</g>${segments}${pulses}${gapLinks}${dots}${pointLabels}<circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="4" fill="${lastColor}" stroke="${hexToRgba(lastColor, 0.3)}" stroke-width="5"/><text x="${labelX.toFixed(1)}" y="${(last.y - 10).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="13" fill="${lastColor}">${formatValue(last.value)}</text></svg>`
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}"><defs><filter id="utbGlow" x="-25%" y="-25%" width="150%" height="150%" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="3.2"/></filter><filter id="utbTail" x="-20%" y="-20%" width="140%" height="140%" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="1.4"/></filter></defs>${gapBands}${grid}${areas}<g opacity="0.16">${glowLines}</g>${pulseGlow}${segments}${pulseCore}${gapLinks}${dots}${pointLabels}<circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="4" fill="${lastColor}" stroke="${hexToRgba(lastColor, 0.3)}" stroke-width="5"/><text x="${labelX.toFixed(1)}" y="${(last.y - 10).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="13" fill="${lastColor}">${formatValue(last.value)}</text></svg>`
 }
 
 /**
  * 输出速度图的流动周期（秒）：按「速度 / 满格刻度」取 5 档，越快周期越短。
  *
- * <p>阈值与 {@link BAR_RATIO_TIERS} 同源：颜色快慢与高光流速表达同一个量，
- * 读者不用额外看图例就能感到「这一段更快」。</p>
+ * <p>阈值与 {@link BAR_RATIO_TIERS} 同源：颜色快慢与高光流速表达同一个量。
+ * 周期约 12–18 秒、中档 15 秒：一颗流星跑完一整条约 15 秒，快档 12 秒、慢档 18 秒，
+ * 既看得清轨迹，也保留「这一段更快」的差别。</p>
  */
 function speedFlowDuration(value: number, fullScale: number): number {
   const ratio = fullScale > 0 ? Math.max(0, Math.min(1, value / fullScale)) : 0
-  if (ratio < 0.1) return 3.2
-  if (ratio < 0.25) return 2.6
-  if (ratio < 0.45) return 2
-  if (ratio < 0.7) return 1.5
-  return 1
+  if (ratio < 0.1) return 18
+  if (ratio < 0.25) return 16.5
+  if (ratio < 0.45) return 15
+  if (ratio < 0.7) return 13.5
+  return 12
 }
 
 /**
  * 首字耗时图的流动周期（秒）：耗时越长周期越长（流得越慢）。
  *
- * <p>阈值沿用 userConfig 的 2/4/8 秒，与首字图颜色分档同源；红色慢档最长 3 秒，
- * 青色快档最短 1 秒。</p>
+ * <p>阈值沿用 userConfig 的四档秒数，与首字图颜色分档同源；五档周期从 12 秒
+ * 递增到 18 秒，中档 15 秒，与速度图共用同一个约 15 秒的节奏。</p>
  */
 function latencyFlowDuration(ms: number): number {
-  if (ms < latencyBounds[0]) return 1
-  if (ms < latencyBounds[1]) return 1.5
-  if (ms < latencyBounds[2]) return 2.2
-  return 3
+  if (ms < latencyBounds[0]) return 12
+  if (ms < latencyBounds[1]) return 13.5
+  if (ms < latencyBounds[2]) return 15
+  if (ms < latencyBounds[3]) return 16.5
+  return 18
 }
 
 /**
@@ -1019,8 +1116,14 @@ function tierColor(value: number | null, bounds: TierBounds): string | undefined
 const DURATION_BOUNDS_MS: TierBounds = [10_000, 30_000, 60_000]
 /** 上下文占比阈值（百分比）：<40 青、40–60 绿、60–80 黄、≥80 红；越高越接近压缩阈值。 */
 const CONTEXT_BOUNDS_PERCENT: TierBounds = [40, 60, 80]
-/** 延迟默认阈值（秒）：<2 青、2–4 绿、4–8 黄、≥8 红；可由 userConfig 覆盖。 */
-const DEFAULT_LATENCY_BOUNDS_SEC: TierBounds = [2, 4, 8]
+/**
+ * 延迟分档阈值（秒）：<2 青、2–4 绿、4–8 黄、8–12 橙、≥12 红；可由 userConfig 覆盖。
+ *
+ * <p>四档阈值对应五档颜色，与速度图的 5 档数量对齐；四个阈值必须严格递增，
+ * 任一无效或未递增时整体回退本默认值。</p>
+ */
+type LatencyBounds = readonly [number, number, number, number]
+const DEFAULT_LATENCY_BOUNDS_SEC: LatencyBounds = [2, 4, 8, 12]
 /** 速度块条满格基准默认值（t/s）：达到该值点亮全部格子；可由 userConfig 覆盖。 */
 const DEFAULT_BAR_FULL_SCALE_TPS = 300
 /** 宽面板请求窗口的默认个数；可由 userConfig 的 recentRequestWindow 覆盖。 */
@@ -1055,12 +1158,12 @@ const REQUEST_MIN_POINTS = 3
 const REQUEST_KEEP = 500
 
 /** 秒阈值换算为毫秒。 */
-function latencyBoundsMs(sec: TierBounds): TierBounds {
-  return [sec[0] * 1000, sec[1] * 1000, sec[2] * 1000]
+function latencyBoundsMs(sec: LatencyBounds): LatencyBounds {
+  return [sec[0] * 1000, sec[1] * 1000, sec[2] * 1000, sec[3] * 1000]
 }
 
 /** 当前生效的延迟阈值（毫秒）；register 时按 userConfig 重建，模块重载即回到默认值。 */
-let latencyBounds: TierBounds = latencyBoundsMs(DEFAULT_LATENCY_BOUNDS_SEC)
+let latencyBounds: LatencyBounds = latencyBoundsMs(DEFAULT_LATENCY_BOUNDS_SEC)
 /** 阈值配置无效时的回退原因，由 session.start 写调试日志。 */
 let latencyConfigIssue: string | null = null
 /** 当前生效的速度块条满格基准（t/s）；register 时按 userConfig 重建，模块重载即回到默认值。 */
@@ -1102,17 +1205,18 @@ function charsPerTokenNow(): number {
   return charsPerToken ?? DEFAULT_CHARS_PER_TOKEN
 }
 
-/** 延迟（毫秒）对应宿主的文本语义色：升序阈值左闭右开；无样本不着色。 */
+/**
+ * 延迟（毫秒）对应颜色：青→绿→黄→橙→红五档，阈值左闭右开；无样本不着色。
+ *
+ * <p>统一返回十六进制：同一套色值同时用于会话页的「平均延迟」文本和首字折线，
+ * 不再区分宿主语义色与 SVG 色，两处颜色不会对不上。</p>
+ */
 function latencyColor(ms: number | null): string | undefined {
-  return tierColor(ms, latencyBounds)
-}
-
-/** 首字耗时的 SVG 色值：阈值与 {@link latencyColor} 一致，十六进制取自 {@link TIER_HEX_COLORS}。 */
-function latencyChartColor(ms: number | null): string | undefined {
   if (ms === null) return undefined
   if (ms < latencyBounds[0]) return TIER_HEX_COLORS.teal
   if (ms < latencyBounds[1]) return TIER_HEX_COLORS.green
   if (ms < latencyBounds[2]) return TIER_HEX_COLORS.yellow
+  if (ms < latencyBounds[3]) return TIER_HEX_COLORS.orange
   return TIER_HEX_COLORS.red
 }
 
@@ -1125,9 +1229,10 @@ function latencySeconds(ms: number): string {
 /**
  * 按 userConfig 重建延迟分档。
  *
- * <p>字段：latencyTealMaxSec / latencyGreenMaxSec / latencyYellowMaxSec（秒），
- * 默认 2 / 4 / 8。单个值缺失或非正数时按该项默认值补齐；三者未严格递增时整体回退
- * 默认值，并在 session.start 写一条调试日志；宿主已按 number 类型校验，这里只检查业务约束。</p>
+ * <p>字段：latencyTealMaxSec / latencyGreenMaxSec / latencyYellowMaxSec /
+ * latencyOrangeMaxSec（秒），默认 2 / 4 / 8 / 12，对应青/绿/黄/橙/红五档。
+ * 单个值缺失或非正数时按该项默认值补齐；四个值未严格递增时整体回退默认值，
+ * 并在 session.start 写一条调试日志；宿主已按 number 类型校验，这里只检查业务约束。</p>
  */
 function applyLatencyConfig(options: PluginOptions): void {
   const read = (key: string, fallback: number): number => {
@@ -1136,12 +1241,13 @@ function applyLatencyConfig(options: PluginOptions): void {
     return Number.isFinite(value) && value > 0 ? value : fallback
   }
 
-  const bounds: [number, number, number] = [
+  const bounds: [number, number, number, number] = [
     read('latencyTealMaxSec', DEFAULT_LATENCY_BOUNDS_SEC[0]),
     read('latencyGreenMaxSec', DEFAULT_LATENCY_BOUNDS_SEC[1]),
     read('latencyYellowMaxSec', DEFAULT_LATENCY_BOUNDS_SEC[2]),
+    read('latencyOrangeMaxSec', DEFAULT_LATENCY_BOUNDS_SEC[3]),
   ]
-  if (bounds[0] < bounds[1] && bounds[1] < bounds[2]) {
+  if (bounds[0] < bounds[1] && bounds[1] < bounds[2] && bounds[2] < bounds[3]) {
     latencyBounds = latencyBoundsMs(bounds)
     latencyConfigIssue = null
     return
@@ -3166,16 +3272,16 @@ function registerUi(on: On): void {
       // 文案里的粒度词：请求级与轮级共用同一套图表，标题与说明按它切换。
       const granularity = useRequests ? '请求' : '轮'
       // 首字耗时读数：与速度点一一对应，缺失（无可见文本的请求）保留 null 占位，
-      // 首字图的柱序号才能与下方输出速度明细的编号继续对齐。
+      // 首字图的点序才能与下方输出速度明细的编号继续对齐。
       const ttftPoints = points.map(point => point.ttftMs)
       const latencySamples = ttftPoints.filter(value => value !== null).length
-      // 首字图满格取「红色阈值」与窗口内最大样本中的较大者：低于红色阈值时三条刻度
-      // 与分档色同源；出现秒级尖峰时不把其余柱子压成一条线。不新增配置项。
+      // 首字图满格取「红色阈值」（第四个阈值）与窗口内最大样本中的较大者：低于红色
+      // 阈值时三条刻度与五档颜色同源；出现秒级尖峰时不把其余读数压平。不新增配置项。
       // 显式指定 reduce<number>：数组元素可空会让 TS 推断出 number|null 的累加类型，
       // 后续 Math.max 与满格比较都会报 number|null 不可赋值；初值本身是数字。
       const latencyPeakMs = ttftPoints.reduce<number>(
         (peak, value) => (value === null ? peak : Math.max(peak, value)),
-        latencyBounds[2],
+        latencyBounds[3],
       )
       const latencyFullScaleMs = Math.max(1, latencyPeakMs)
       // 顶部平均值与各点同口径：分母用纯生成时长之和，不再含首字等待。
@@ -3286,7 +3392,7 @@ function registerUi(on: On): void {
       const latencyHeight = showsCharts
         ? Math.min(460, Math.max(LATENCY_MIN_PX, Math.round(svgTotal * 0.6)))
         : 0
-      const latencyColors = ttftPoints.map(value => latencyChartColor(value))
+      const latencyColors = ttftPoints.map(value => latencyColor(value))
       const latencySvg =
         showsCharts && latencyHeight > 0 && latencySamples > 0
           ? latencyChartSvg(ttftPoints, latencyColors, latencyFullScaleMs, chartWidth, latencyHeight)
