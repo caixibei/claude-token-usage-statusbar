@@ -455,27 +455,6 @@ function modelLabel(model: string): string {
 }
 
 /**
- * 速度档位标签：按参考插件的档位说明图分级。
- *
- * <p>区间左闭右开（如 40-70 表示 40 ≤ 速度 &lt; 70），文本直接使用区间描述，与图例
- * 保持一致。只返回文本：所有 tps 读数的颜色统一由 {@link speedColor} 按达成满格的
- * 比例计算，同一读数在任何视图里颜色一致。</p>
- */
-function tpsLabel(tps: number | null): string {
-  if (tps === null) return '—'
-  if (tps < 40) return '<40'
-  if (tps < 70) return '40-70'
-  if (tps < 150) return '70-150'
-  if (tps < 200) return '150-200'
-  if (tps < 300) return '200-300'
-  if (tps < 500) return '300-500'
-  if (tps < 800) return '500-800'
-  if (tps < 1000) return '800-1000'
-  if (tps < 2000) return '1000-2000'
-  return '≥2000'
-}
-
-/**
  * 首字耗时图的五档色板：青=最佳、绿=良好、黄=偏慢、橙=慢、红=差。
  *
  * <p>宿主的文本语义色（{@code warning}/{@code error}）不能写进 SVG 的 fill/stroke，
@@ -527,6 +506,55 @@ function barRatioColor(value: number, fullScale: number): string {
     if (ratio < tier.limit) return tier.color
   }
   return BAR_RATIO_TIERS[BAR_RATIO_TIERS.length - 1]?.color ?? '#A855F7'
+}
+
+/**
+ * 速度分档的绝对边界（升序）：满格刻度 × 各档比例上限；最后一档无上界，不产生边界。
+ *
+ * <p>折线阈值切段与档位文本共用这一组边界，保证「文字说在哪档」与「线画成什么颜色」
+ * 出自同一个定义。</p>
+ */
+function speedTierBoundaries(fullScale: number): number[] {
+  const max = Math.max(1, fullScale)
+  return BAR_RATIO_TIERS
+    .filter(tier => Number.isFinite(tier.limit))
+    .map(tier => tier.limit * max)
+}
+
+/**
+ * 分档边界的显示文本：整数直接写，非整数保留一位小数。
+ *
+ * <p>边界由比例 × 满格刻度算出，可能带小数（如满格 350 时的 157.5）；四舍五入会把
+ * 文本边界与颜色边界错开，反而重新制造「文字一档、颜色两色」。</p>
+ */
+function formatTierBound(value: number): string {
+  return Number.isInteger(value) ? String(value) : value.toFixed(1)
+}
+
+/**
+ * 速度档位文本：与 {@link speedColor} 同源，写出该读数所在颜色档的绝对速度区间。
+ *
+ * <p>旧的绝对阶梯（40-70、150-200…）与颜色档的比例边界不一致：满格 500 时颜色在
+ * 225 t/s 换档，而文字把 200-300 当一档，同一档内出现两种颜色。现在区间由
+ * {@link BAR_RATIO_TIERS} 乘以满格刻度得到，读数、颜色与区间三者同源——读到哪个
+ * 区间就一定是哪种颜色。区间左闭右开，最高档无上界。</p>
+ */
+function speedTierLabel(tps: number | null, fullScale: number): string {
+  if (tps === null) return '—'
+  const max = Math.max(1, fullScale)
+  const ratio = Math.max(0, Math.min(1, tps / max))
+  let lower = 0
+  for (const tier of BAR_RATIO_TIERS) {
+    const upper = Number.isFinite(tier.limit) ? tier.limit * max : Number.POSITIVE_INFINITY
+    if (ratio < tier.limit) {
+      if (!Number.isFinite(upper)) return `≥${formatTierBound(lower)}`
+      return lower === 0
+        ? `<${formatTierBound(upper)}`
+        : `${formatTierBound(lower)}-${formatTierBound(upper)}`
+    }
+    lower = upper
+  }
+  return `≥${formatTierBound(lower)}`
 }
 
 /**
@@ -632,11 +660,33 @@ type MeteorLayer = {
 }
 
 /**
+ * 折线的一段同色小段：两端坐标与整段颜色；{@code value} 是端点读数。
+ *
+ * <p>原始折线跨过颜色分档阈值时会被切成多个小段，每段颜色恒定，颜色边界落在真实的
+ * 阈值穿越点上，而不是整段取右端点色——阈值边界因此不会被吸附到数据点。</p>
+ */
+type ChartPiece = {
+  readonly from: { readonly x: number; readonly y: number; readonly value: number }
+  readonly to: { readonly x: number; readonly y: number; readonly value: number }
+  readonly color: string
+}
+
+/**
+ * 折线分档定义：阈值是数据单位下的绝对边界（升序、左闭右开），{@code colorOf}
+ * 把任一读数映射到档位色。折线小段、面积、圆点、最新值与阈值穿越点共用这一个函数，
+ * 颜色只有一处来源。</p>
+ */
+type ChartTiers = {
+  readonly boundaries: readonly number[]
+  readonly colorOf: (value: number) => string
+}
+
+/**
  * 流星轨迹：整条折线（含缺口跨段）的路径、总长度、跑完一圈的周期，以及光晕颜色的关键帧。
  *
  * <p>{@code colors} 记录「流到该段时用哪个档位色」：{@code at} 是该段起点在整条
- * 轨迹上的长度占比（0–1），与亮头位置同步。光晕随流星所经档位渐变，经过跨档点
- * 时颜色换成折线在该点的档位色，不会出现一颗绿流星飘在黄色折线上。</p>
+ * 轨迹上的长度占比（0–1），与亮头位置同步。颜色取自切分后的同色小段，光晕在阈值
+ * 穿越点与折线同时换色，不会出现一颗绿流星飘在蓝色折线上。</p>
  */
 type MeteorTrack = {
   coords: string
@@ -646,65 +696,61 @@ type MeteorTrack = {
 }
 
 /**
- * 把全部有效样本连成一条流星轨迹：整张图只有这一颗流星，缺口段也连在轨迹上。
+ * 把切分后的同色小段连成一条流星轨迹：整张图只有这一颗流星，缺口段也连在轨迹上。
  *
- * <p>轨迹长度等于逐点折线（含缺口跨段）的总长；周期按各分段的 {@code flowDuration}
+ * <p>轨迹长度等于全部小段（含缺口跨段）的总长；周期按各小段的 {@code flowDuration}
  * 长度加权平均后再夹在 10–15 秒，保证整张图一圈十几秒走完，不随样本数、断裂段数
  * 变慢。缺失样本越多缺口越宽，流星沿灰色插值虚线滑过该段的时间也越长，但整圈周期
  * 始终落在区间内。</p>
  *
  * <p>{@code colors} 记录「流到该段时用哪个颜色」：{@code at} 是该段起点在整条
- * 轨迹上的长度占比（0–1），与亮头位置同步；经过跨档点时颜色换成折线在该点的档位色，
- * 经过缺口跨段时换成与插值虚线同色的灰——光晕颜色始终指向脚下那段线条代表什么。
- * 相邻同色合并，末端补一个同色关键帧到 1，离散切换才不会把最后一段拉成渐变。</p>
+ * 轨迹上的长度占比（0–1），与亮头位置同步；颜色来自小段自身，阈值穿越点与缺口跨段
+ * 都会显式换色——光晕颜色始终指向脚下那段线条代表什么。相邻同色合并，末端补一个
+ * 同色关键帧到 1，离散切换才不会把最后一段拉成渐变。</p>
  *
- * @param points 全部有效样本，按时间顺序排列，已含横跨缺口的相邻点
- * @param colorAt 取指定样本的档位色
- * @param flowDuration 取指定样本在一圈中的基准周期（秒）
- * @param gapThreshold 相邻点横向间距超过该像素值即视为跨缺口，与灰色插值虚线同一判定
- * @return 轨迹；样本不足或总长过短时返回 {@code null}，只留折线与圆点
+ * @param pieces 全部同色小段，按时间顺序排列，已含横跨缺口的相邻点
+ * @param flowDuration 取指定读数的基准周期（秒）
+ * @return 轨迹；小段为空或总长过短时返回 {@code null}，只留折线与圆点
  */
 function buildMeteorTrack(
-  points: readonly LineChartPoint[],
-  colorAt: (index: number) => string,
+  pieces: readonly ChartPiece[],
   flowDuration: (value: number) => number,
-  gapThreshold: number,
 ): MeteorTrack | null {
+  if (pieces.length === 0) return null
   const lengths: number[] = []
   let trackLength = 0
   let weightedDuration = 0
-  for (let index = 1; index < points.length; index += 1) {
-    const previous = points[index - 1]
-    const point = points[index]
-    if (!previous || !point) continue
-    const length = Math.hypot(point.x - previous.x, point.y - previous.y)
+  for (const piece of pieces) {
+    const length = Math.hypot(piece.to.x - piece.from.x, piece.to.y - piece.from.y)
     lengths.push(length)
     trackLength += length
-    weightedDuration += flowDuration(point.value) * length
+    weightedDuration += flowDuration(piece.to.value) * length
   }
   // 总长不足 4px 时流星会挤成一点，只保留折线与圆点，不画看不清的光。
-  if (points.length < 2 || trackLength < 4) return null
+  if (trackLength < 4) return null
   // 光晕关键帧：每段起点记录该段的颜色，相邻同色合并；跨缺口段用灰色，与灰色插值
   // 虚线同色，光晕在缺口处不再是某个档位的颜色，而是「这段没有实测值」的灰。末端
   // 必须补到 1，否则 SMIL 会把整组 keyTimes 判为非法而丢弃，颜色退化成静态色。
   const colors: { at: number; color: string }[] = []
   let travelled = 0
-  for (let index = 1; index < points.length; index += 1) {
-    const previous = points[index - 1]
-    const point = points[index]
-    if (!previous || !point) continue
-    const color = point.x - previous.x > gapThreshold ? GAP_LINK_COLOR : colorAt(point.index)
-    if (colors[colors.length - 1]?.color !== color) {
-      colors.push({ at: travelled / trackLength, color })
+  for (let index = 0; index < pieces.length; index += 1) {
+    const piece = pieces[index]
+    if (!piece) continue
+    if (colors[colors.length - 1]?.color !== piece.color) {
+      colors.push({ at: travelled / trackLength, color: piece.color })
     }
-    travelled += lengths[index - 1] ?? 0
+    travelled += lengths[index] ?? 0
   }
   // 末端补一个同色关键帧到 1：颜色按 discrete 切换，最后一段必须显式延续到段尾；
   // 若把跨档点直接拉到 1，颜色会在整段里渐变，与流星所经的档位对不上。
   const lastStop = colors[colors.length - 1]
   if (lastStop && lastStop.at < 1) colors.push({ at: 1, color: lastStop.color })
+  const first = pieces[0]
+  if (!first) return null
   return {
-    coords: points.map(point => `${point.x.toFixed(1)},${point.y.toFixed(1)}`).join(' '),
+    coords: [first.from, ...pieces.map(piece => piece.to)]
+      .map(point => `${point.x.toFixed(1)},${point.y.toFixed(1)}`)
+      .join(' '),
     trackLength,
     duration: Math.min(15, Math.max(10, weightedDuration / trackLength)),
     colors,
@@ -720,9 +766,10 @@ function buildMeteorTrack(
  * （line / polyline / path / circle / text）与 SMIL 动画，不引入渐变与脚本；高斯光晕
  * 依赖一层 {@code feGaussianBlur}，宿主若丢弃滤镜，仍有同色叠层描边兜底。</p>
  *
- * <p>面积按折线的每一段分区填充：每段用右端点的档位色、同一透明度铺到底部基线，
- * 面积颜色与折线、圆点同源，跨过阈值时在数据点处换色；不使用渐变，颜色变化就是
- * 分档边界本身。</p>
+ * <p>面积与折线按折线的同色小段分区绘制：一段原始折线跨过颜色分档阈值时，在数值
+ * 穿越处插点切开，每段用该段档位色、同一透明度铺到底部基线；面积、折线、柔光与
+ * 圆点共用同一组切线，颜色变化落在真实阈值上，而不是被吸附到右端数据点。不使用
+ * 渐变，颜色变化就是分档边界本身。</p>
  *
  * <p>每个数据点上方按可用宽度标注数值：点距能并排放下相邻标签时逐点标注，拥挤时
  * 从最右侧样本向左隔点标注，保证相邻标签不互相压住；最新样本由末端大号标签承担，
@@ -731,7 +778,7 @@ function buildMeteorTrack(
  * <p>流动高光是流星形状：档位色光晕经一层高斯模糊铺开，中间是一个 7px 的白色亮头，
  * 后面跟三条逐级变淡的拖尾。整张图只有一颗流星，沿全部有效样本组成的折线从首点跑到
  * 尾点再循环，缺口段沿灰色插值虚线滑过，断裂再多也不会同时亮起多颗。光晕颜色按流星
- * 所经档位切换，在跨档点与折线同步换色；滑过缺口跨段时换成与插值虚线同色的灰，不冒充
+ * 所经档位切换，在阈值穿越点与折线同步换色；滑过缺口跨段时换成与插值虚线同色的灰，不冒充
  * 任何档位的读数。模糊只加在整条轨迹的一层滤镜组上，不逐层建滤镜。滤镜外还保留两层
  * 同色描边，宿主丢弃滤镜时退化为色晕。</p>
  *
@@ -754,8 +801,8 @@ function buildMeteorTrack(
  */
 function lineChartSvg(
   values: readonly (number | null)[],
-  colors: readonly (string | undefined)[],
   fullScale: number,
+  tiers: ChartTiers,
   flowDuration: (value: number) => number,
   formatGrid: (value: number) => string,
   formatValue: (value: number) => string,
@@ -775,7 +822,8 @@ function lineChartSvg(
   const stepX = innerW / (values.length - 1)
   const xOf = (index: number) => left + index * stepX
   const yOf = (value: number) => top + innerH - Math.min(1, Math.max(0, value) / max) * innerH
-  const colorAt = (index: number) => colors[index] ?? '#3AAC85'
+  const colorOf = tiers.colorOf
+  const boundaries = tiers.boundaries
   const points = values.map((value, index) =>
     value === null
       ? null
@@ -802,29 +850,58 @@ function lineChartSvg(
     .join('')
   // 只有含 2 个以上点的连续段才画面积、折线与高光；孤立样本由圆点与最新值标注表达。
   const lineRuns = runs.filter(item => item.length >= 2)
-  // 面积逐段分区：每段从基线沿两点连成的梯形，填右端点的档位色，跨阈值时在点处换色。
-  const areas = lineRuns
-    .map(item =>
-      item
-        .slice(1)
-        .map((point, index) => {
-          const previous = item[index]
-          if (!previous) return ''
-          return `<path d="M${previous.x.toFixed(1)},${baseline} L${previous.x.toFixed(1)},${previous.y.toFixed(1)} L${point.x.toFixed(1)},${point.y.toFixed(1)} L${point.x.toFixed(1)},${baseline} Z" fill="${hexToRgba(colorAt(point.index), 0.16)}"/>`
+  // 阈值切段：一段折线跨过颜色档位时，在数值穿越处插点切成同色小段；升速段向上穿、
+  // 降速段向下穿，颜色边界落在真实阈值上，不再把整段涂成右端点色。只切严格落在两点
+  // 之间的阈值——端点恰好等于阈值时按左闭右开口径已属相邻档，再切只会得到零长片段。
+  // 每个小段取两端数值的中点定色：中点必落在同一档内，升速与降速都不需要额外偏移，
+  // 也不会因为阈值点自身属于上一档而把降速段的那一截染错。
+  const pieceOfRun = (item: readonly LineChartPoint[]): ChartPiece[] => {
+    const pieces: ChartPiece[] = []
+    for (let index = 1; index < item.length; index += 1) {
+      const previous = item[index - 1]
+      const point = item[index]
+      if (!previous || !point) continue
+      const ascending = point.value > previous.value
+      const span = point.value - previous.value
+      const limits = boundaries
+        .filter(limit => ascending
+          ? limit > previous.value && limit < point.value
+          : limit < previous.value && limit > point.value)
+        .sort((first, second) => (ascending ? first - second : second - first))
+      const vertices: ChartPiece['to'][] = [previous]
+      for (const limit of limits) {
+        const ratio = span === 0 ? 0 : (limit - previous.value) / span
+        vertices.push({
+          x: previous.x + (point.x - previous.x) * ratio,
+          y: yOf(limit),
+          value: limit,
         })
+      }
+      vertices.push(point)
+      for (let vertex = 1; vertex < vertices.length; vertex += 1) {
+        const from = vertices[vertex - 1]
+        const to = vertices[vertex]
+        if (!from || !to) continue
+        pieces.push({ from, to, color: colorOf((from.value + to.value) / 2) })
+      }
+    }
+    return pieces
+  }
+  const runPieces = lineRuns.map(item => pieceOfRun(item))
+  // 面积逐段分区：每个同色小段从基线沿两点连成的梯形，填该段档位色；切线落在阈值处，
+  // 面积与折线共用同一条颜色边界。
+  const areas = runPieces
+    .map(pieces =>
+      pieces
+        .map(piece => `<path d="M${piece.from.x.toFixed(1)},${baseline} L${piece.from.x.toFixed(1)},${piece.from.y.toFixed(1)} L${piece.to.x.toFixed(1)},${piece.to.y.toFixed(1)} L${piece.to.x.toFixed(1)},${baseline} Z" fill="${hexToRgba(piece.color, 0.16)}"/>`)
         .join(''),
     )
     .join('')
-  // 折线逐段分档：每段用右端点的档位色，圆点同色，跨过档位阈值时颜色在点处切换。
-  const segments = lineRuns
-    .map(item =>
-      item
-        .slice(1)
-        .map((point, index) => {
-          const previous = item[index]
-          if (!previous) return ''
-          return `<line x1="${previous.x.toFixed(1)}" y1="${previous.y.toFixed(1)}" x2="${point.x.toFixed(1)}" y2="${point.y.toFixed(1)}" stroke="${colorAt(point.index)}" stroke-width="2.4" stroke-linecap="round"/>`
-        })
+  // 折线逐段分档：同色小段逐条绘制，圆点同色；颜色在阈值穿越点切换，不再整段取端点色。
+  const segments = runPieces
+    .map(pieces =>
+      pieces
+        .map(piece => `<line x1="${piece.from.x.toFixed(1)}" y1="${piece.from.y.toFixed(1)}" x2="${piece.to.x.toFixed(1)}" y2="${piece.to.y.toFixed(1)}" stroke="${piece.color}" stroke-width="2.4" stroke-linecap="round"/>`)
         .join(''),
     )
     .join('')
@@ -851,23 +928,30 @@ function lineChartSvg(
       return `<path d="M${previous.x.toFixed(1)},${baseline} L${previous.x.toFixed(1)},${previous.y.toFixed(1)} L${point.x.toFixed(1)},${point.y.toFixed(1)} L${point.x.toFixed(1)},${baseline} Z" fill="${hexToRgba(GAP_LINK_COLOR, 0.16)}"/>`
     })
     .join('')
-  // 柔光：同一条折线加粗、低透明度铺底，兼容不支持 filter 的宿主。
-  const glowLines = lineRuns
-    .map(item =>
-      item
-        .slice(1)
-        .map((point, index) => {
-          const previous = item[index]
-          if (!previous) return ''
-          return `<line x1="${previous.x.toFixed(1)}" y1="${previous.y.toFixed(1)}" x2="${point.x.toFixed(1)}" y2="${point.y.toFixed(1)}" stroke="${colorAt(point.index)}" stroke-width="7" stroke-linecap="round"/>`
-        })
+  // 柔光：同一条折线加粗、低透明度铺底，兼容不支持 filter 的宿主；同样按同色小段
+  // 绘制，光晕与折线在阈值穿越点同时换色。
+  const glowLines = runPieces
+    .map(pieces =>
+      pieces
+        .map(piece => `<line x1="${piece.from.x.toFixed(1)}" y1="${piece.from.y.toFixed(1)}" x2="${piece.to.x.toFixed(1)}" y2="${piece.to.y.toFixed(1)}" stroke="${piece.color}" stroke-width="7" stroke-linecap="round"/>`)
         .join(''),
     )
     .join('')
-  // 流动高光只画一颗：轨迹由全部有效样本连成（缺口段也在轨迹上），整张图任一时刻
-  // 只有一个光点，断裂再多也不会同时亮起多颗；缺口处流星沿灰色插值虚线滑过，光晕
-  // 同步换成同一种灰，不冒充任何档位的读数。
-  const meteorTrack = buildMeteorTrack(flatPoints, colorAt, flowDuration, stepX * 1.5)
+  // 流动高光只画一颗：轨迹由全部有效样本与阈值穿越点连成（缺口段也在轨迹上），整张图
+  // 任一时刻只有一个光点，断裂再多也不会同时亮起多颗；缺口处流星沿灰色插值虚线滑过，
+  // 光晕同步换成同一种灰，不冒充任何档位的读数。
+  const trackPieces: ChartPiece[] = []
+  for (let index = 1; index < flatPoints.length; index += 1) {
+    const previous = flatPoints[index - 1]
+    const point = flatPoints[index]
+    if (!previous || !point) continue
+    if (point.x - previous.x > stepX * 1.5) {
+      trackPieces.push({ from: previous, to: point, color: GAP_LINK_COLOR })
+    } else {
+      trackPieces.push(...pieceOfRun([previous, point]))
+    }
+  }
+  const meteorTrack = buildMeteorTrack(trackPieces, flowDuration)
   const meteorTracks: MeteorTrack[] = meteorTrack ? [meteorTrack] : []
   // 亮头长 7px；同一颗流星的各层只靠偏移错开头长、速度相同，跑完「短划 + 整条轨迹」正好循环。
   // 光晕颜色走 stroke 关键帧：SMIL 按路径进度插值，流星跨档时颜色按所经档位切换；
@@ -914,7 +998,7 @@ function lineChartSvg(
   const dots = points
     .map(point =>
       point
-        ? `<circle cx="${point.x.toFixed(1)}" cy="${point.y.toFixed(1)}" r="2" fill="${colorAt(point.index)}"/>`
+        ? `<circle cx="${point.x.toFixed(1)}" cy="${point.y.toFixed(1)}" r="2" fill="${colorOf(point.value)}"/>`
         : '',
     )
     .join('')
@@ -948,7 +1032,7 @@ function lineChartSvg(
       return `<text x="${point.x.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" font-family="monospace" font-size="11" fill="${SVG_LABEL_COLOR}">${formatValue(point.value)}</text>`
     })
     .join('')
-  const lastColor = colorAt(last.index)
+  const lastColor = colorOf(last.value)
   const labelX = Math.min(width - right, last.x + 8)
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}"><defs><filter id="utbGlow" x="-25%" y="-25%" width="150%" height="150%" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="3.2"/></filter><filter id="utbTail" x="-20%" y="-20%" width="140%" height="140%" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="1.4"/></filter></defs>${grid}${areas}${gapAreas}<g opacity="0.16">${glowLines}</g>${pulseGlow}${segments}${pulseCore}${gapLinks}${dots}${pointLabels}<circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="4" fill="${lastColor}" stroke="${hexToRgba(lastColor, 0.3)}" stroke-width="5"/><text x="${labelX.toFixed(1)}" y="${(last.y - 10).toFixed(1)}" text-anchor="end" font-family="monospace" font-size="13" fill="${lastColor}">${formatValue(last.value)}</text></svg>`
 }
@@ -993,15 +1077,20 @@ function latencyFlowDuration(ms: number): number {
  */
 function speedChartSvg(
   points: readonly number[],
-  colors: readonly string[],
   fullScale: number,
   width = 560,
   height = 110,
 ): string {
+  // 分档阈值与颜色同源：speedTierBoundaries 把 BAR_RATIO_TIERS 的比例上限换算成绝对
+  // 读数，颜色由 barRatioColor 按同一满格刻度计算。阈值切段、圆点与最新值共用这一组
+  // 定义，不另传一份颜色数组，避免两份颜色来源在阈值处对不上。
   return lineChartSvg(
     points,
-    colors,
     fullScale,
+    {
+      boundaries: speedTierBoundaries(fullScale),
+      colorOf: value => barRatioColor(value, fullScale),
+    },
     value => speedFlowDuration(value, fullScale),
     value => String(Math.round(value)),
     value => value.toFixed(1),
@@ -1019,15 +1108,19 @@ function speedChartSvg(
  */
 function latencyChartSvg(
   values: readonly (number | null)[],
-  colors: readonly (string | undefined)[],
   fullScaleMs: number,
   width = 560,
   height = 110,
 ): string {
   return lineChartSvg(
     values,
-    colors,
     fullScaleMs,
+    {
+      // 阈值沿用 userConfig 的四档秒数；颜色函数与顶部平均延迟文本同源，
+      // 阈值切段与圆点着色都按这一组边界计算。
+      boundaries: latencyBounds,
+      colorOf: value => latencyColor(value) ?? TIER_HEX_COLORS.green,
+    },
     latencyFlowDuration,
     latencySeconds,
     latencySeconds,
@@ -3324,8 +3417,9 @@ function registerUi(on: On): void {
       const values = points.map(p => p.tps).filter(v => v > 0)
       const peak = values.length > 0 ? Math.max(...values) : null
       const low = values.length > 0 ? Math.min(...values) : null
-      // 档位文本与颜色分开：文本是绝对区间，颜色统一按达成满格的比例取档。
-      const level = { label: tpsLabel(avg), color: speedColor(avg) }
+      // 档位文本与颜色同源：区间由 BAR_RATIO_TIERS × 满格刻度算出，颜色也按同一组边界
+      // 取档；同一读数不会再出现「文字在一档、颜色已是另一档」。
+      const level = { label: speedTierLabel(avg, barFullScaleTps), color: speedColor(avg) }
       const model = latestPoint
         ? clip(modelLabel(latestPoint.model), Math.max(10, e.props.bodyColumns - 30))
         : '—'
@@ -3412,21 +3506,19 @@ function registerUi(on: On): void {
       const chartHeight = showsCharts
         ? Math.min(300, Math.max(CHART_MIN_PX, Math.round(svgTotal * 0.4)))
         : 0
-      const barColors = points.map(p => speedColor(p.tps) ?? '#17C964')
       const chartSvg =
         showsCharts && chartHeight > 0
-          ? speedChartSvg(trend, barColors, barFullScale, chartWidth, chartHeight)
+          ? speedChartSvg(trend, barFullScale, chartWidth, chartHeight)
           : ''
       // 宽面板首字耗时折线图：与速度折线共用同一份高度预算；纵轴按首字秒数、折线
-      // 逐点按延迟分档，与速度的满格刻度无关，两种量不在同一张图里共用纵轴比例。
+      // 按延迟阈值切段着色，与速度的满格刻度无关，两种量不在同一张图里共用纵轴比例。
       // 缺失样本在折线上断开，不跨缺口连线；没有有效样本时不画图块。
       const latencyHeight = showsCharts
         ? Math.min(460, Math.max(LATENCY_MIN_PX, Math.round(svgTotal * 0.6)))
         : 0
-      const latencyColors = ttftPoints.map(value => latencyColor(value))
       const latencySvg =
         showsCharts && latencyHeight > 0 && latencySamples > 0
-          ? latencyChartSvg(ttftPoints, latencyColors, latencyFullScaleMs, chartWidth, latencyHeight)
+          ? latencyChartSvg(ttftPoints, latencyFullScaleMs, chartWidth, latencyHeight)
           : ''
       // 窄面板块条：序号 2 列 + 两个间距 + 数值列，其余列给条；按同样的列宽系数换算并
       // 向下取整，与图表宽度同一口径。数值列按本轮读数的实际字符数取 4–6 列：常规
@@ -3453,8 +3545,8 @@ function registerUi(on: On): void {
             <Text color={level.color} size="caption">{level.label}</Text>
             <Text dimColor size="caption">· {model}</Text>
           </Box>
-          {/* 趋势折线：网格与刻度中性灰，折线逐点按档位色、面积用平均色做柔和底色，
-              叠加 SVG 内部的流动高光；无数据时不绘制。
+          {/* 趋势折线：网格与刻度中性灰，折线与面积在阈值穿越点切段换色（不再整段取
+              端点色），叠加 SVG 内部的流动高光；无数据时不绘制。
               标题与说明各占一行，读者不用猜这张图看什么。 */}
           {chartSvg !== '' && SvgTag !== null && (
             <Box flexDirection="column">
