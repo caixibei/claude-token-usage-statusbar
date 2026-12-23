@@ -1,6 +1,6 @@
 # Claude Usage Toolbar
 
-[![Version](https://img.shields.io/badge/version-0.2.105-2ea44f?style=flat-square)](.claude-plugin/plugin.json)
+[![Version](https://img.shields.io/badge/version-0.2.106-2ea44f?style=flat-square)](.claude-plugin/plugin.json)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Claude%20Desktop%20%7C%20Claude%20Code-6f42c1?style=flat-square)
 ![Type](https://img.shields.io/badge/type-Claude%20mod-ff8c00?style=flat-square)
@@ -52,7 +52,7 @@ Claude Desktop / Claude Code 的用量与提示词增强 mod：⚡ 实时生成�
 
 ### 📊 面板视图
 
-面板共五个页签：速度、增强、会话、代理、标题，共享同一份会话数据，切换只改变展示方式。下方速度、增强、会话、代理四个视图附截图（标题视图为时间线，未附图），截图均来自真实会话。
+面板共五个页签：速度、增强、会话、代理、标题，共享同一份会话数据，切换只改变展示方式。以下各视图截图均来自真实会话；速度、会话、标题为最新界面，增强与代理视图的截图将在后续更新。
 
 #### ⚡ 速度：最近轮次的输出速度
 
@@ -79,7 +79,7 @@ Claude Desktop / Claude Code 的用量与提示词增强 mod：⚡ 实时生成�
 
 #### 🧮 会话：当前会话的完整账单
 
-![会话视图：当前会话累计、估算费用、上下文水位条、Token 构成、请求与性能、模型明细与重置入口](assets/panel-session.png)
+![会话视图：当前会话累计、估算费用、上下文水位条、Token 构成、请求与性能、模型明细](assets/panel-session.png)
 
 - 三张摘要卡：累计 token、估算费用、上下文占比（10 格方块水位条）
 - Token 构成：输入、输出、缓存读取、缓存写入与缓存率，缓存率按 95/90/80 三档着色
@@ -97,6 +97,8 @@ Claude Desktop / Claude Code 的用量与提示词增强 mod：⚡ 实时生成�
 - 子代理独立统计，不计入会话累计；宿主不提供这些循环的名称与费用，模型取最近一次响应
 
 #### 🏷️ 标题：提炼里程碑
+
+![标题视图：标题提炼时间线，实心圆点表示已写入侧栏、空心圆点表示待应用，每条含触发轮次、变化来源、模型与耗时](assets/panel-title.png)
 
 - 按时间从旧到新排列每次标题提炼：时间、触发轮次、完整标题、变化来源与耗时
 - 实心圆点表示已写入侧栏，空心圆点表示最新一条尚未被设置钩子写入（下一次提交时生效）
@@ -315,7 +317,8 @@ claude plugin install usage-toolbar --marketplace <owner>/<repo>
 │   ├── panel-speed.png    # 速度视图
 │   ├── panel-enhance.png  # 增强视图
 │   ├── panel-session.png  # 会话视图
-│   └── panel-agents.png   # 代理视图
+│   ├── panel-agents.png   # 代理视图
+│   └── panel-title.png    # 标题视图
 ├── README.md
 └── LICENSE
 ```
