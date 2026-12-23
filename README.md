@@ -1,4 +1,4 @@
-# 📊 usage-toolbar
+# Claude Usage Toolbar
 
 [![Version](https://img.shields.io/badge/version-0.2.105-2ea44f?style=flat-square)](.claude-plugin/plugin.json)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
