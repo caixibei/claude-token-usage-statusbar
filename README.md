@@ -1,6 +1,6 @@
 # 📊 usage-toolbar
 
-[![Version](https://img.shields.io/badge/version-0.2.104-2ea44f?style=flat-square)](.claude-plugin/plugin.json)
+[![Version](https://img.shields.io/badge/version-0.2.105-2ea44f?style=flat-square)](.claude-plugin/plugin.json)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Claude%20Desktop%20%7C%20Claude%20Code-6f42c1?style=flat-square)
 ![Type](https://img.shields.io/badge/type-Claude%20mod-ff8c00?style=flat-square)
@@ -15,6 +15,9 @@ Claude Desktop / Claude Code 的用量与提示词增强 mod：⚡ 实时生成�
 
 > [!NOTE]
 > 本项目参考社区插件 [zcode-token-usage-statusbar](https://github.com/ByteRax/zcode-token-usage-statusbar) 的功能设计，使用 Claude 官方 mod 机制实现，不修改宿主程序文件。
+
+> [!IMPORTANT]
+> 本项目是个人维护的第三方开源插件，与 Anthropic 无隶属或官方关系。请仅在合法合规的场景下使用，使用风险自负；详见下方[免责声明](#免责声明)。
 
 ## ✨ 功能
 
@@ -42,14 +45,14 @@ Claude Desktop / Claude Code 的用量与提示词增强 mod：⚡ 实时生成�
 - ✨ **`/enhance`**：增强当前输入框草稿
 - 🧹 **清空记录**：增强视图右上角的「清空记录…」使用面板内两步确认，只删除当前会话的增强记录，删除后无法恢复；确认不会写入会话；可在 `userConfig` 中把 `allowEnhanceClear` 设为「不可重置」关闭该入口
 - ♻️ **`/resetusage`**：重置当前会话统计；会话视图底部的「重置统计…」按钮效果相同。两个入口都使用面板内两步确认：先点「重置统计…」，再点「确认重置」；`/resetusage` 会打开面板并停在确认步骤。确认只存在于面板内，不会写入会话。取消、切换页签或关闭面板都视为取消；重置成功或取消都不向对话发送消息，诊断信息只写入调试日志；可在 `userConfig` 中把 `allowSessionReset` 设为「不可重置」关闭该入口与命令
-- 🚀 **发送前增强**：消息以 `++` 或 `增强：` 开头时，提交前用当前模型改写再发出；第一条消息也能用，普通消息不受影响。不要用 `!`：宿主会把行首 `!` 交给 shell
+- 🚀 **发送前增强**：消息以 `++` 或 `增强：` 开头时（中英文冒号均可），提交前用当前模型改写再发出；第一条消息也能用，普通消息不受影响。不要用 `!`：宿主会把行首 `!` 交给 shell
 - 🗂️ **面板五个视图**：速度、增强、会话、代理、标题；面板以对话框形态打开，Esc 关闭
 - 🔄 **面板刷新**：面板由宿主拉取式绘制，插件在每次模型响应结束、宿主测量推送与压缩完成后请求重绘；面板里的上下文与费用始终来自最近一次宿主读数
 - 🔒 **会话隔离**：五个视图都只展示当前会话的数据；增强记录与标题里程碑按会话 id 归属，只显示当前会话的记录
 
-### 📊 面板四视图
+### 📊 面板视图
 
-五个视图共享同一份会话数据，切换只改变展示方式。以下截图均来自真实会话。
+面板共五个页签：速度、增强、会话、代理、标题，共享同一份会话数据，切换只改变展示方式。下方速度、增强、会话、代理四个视图附截图（标题视图为时间线，未附图），截图均来自真实会话。
 
 #### ⚡ 速度：最近轮次的输出速度
 
@@ -167,8 +170,9 @@ Claude Desktop / Claude Code 的用量与提示词增强 mod：⚡ 实时生成�
 | `panelViewMode` | `双视图切换`（默认）/ `仅窄面板` / `仅宽面板` | 双视图模式在页签行最右侧显示宽/窄切换按钮（`↔`），初始按面板列数自动判断，手动切换后以选择为准；另两项强制单一布局且不显示按钮。终端与「仅宽面板」组合时仍走窄视图（终端没有 SVG） |
 | `wideMinColumns` | 默认 64 | 仅双视图模式生效：未手动切换时，面板可用列数达到该值显示宽视图，低于则窄视图 |
 | `panelColumnPx` | 默认 9.4（有效范围 6–14） | 把面板字符列数换算成图表与块条像素宽度的系数。宿主只给字符列数、没有像素宽度 API：按真实列宽填写让图表铺满面板，调小则右侧留白；超过真实列宽时宿主会把 SVG 横向压扁（刻度变窄、柱变细），不会出现横向滚动。超出 6–14 视为无效，回退默认 9.4 并写调试日志 |
+| `recentRequestWindow` | 默认 20（上限 200） | 宽面板的速度趋势、首字折线与输出速度明细展示最近多少个主会话请求；子代理请求不计入本窗口，它们在代理页单独统计。留空或填非正数按默认值处理 |
 
-三项都可写入 `~/.claude/settings.json` 的 `pluginConfigs.usage-toolbar.options`，`/config` 中对应 `usage-toolbar.panelViewMode`、`usage-toolbar.wideMinColumns`、`usage-toolbar.panelColumnPx`；配置改动在插件重新加载后生效。
+四项都可写入 `~/.claude/settings.json` 的 `pluginConfigs.usage-toolbar.options`，`/config` 中对应 `usage-toolbar.panelViewMode`、`usage-toolbar.wideMinColumns`、`usage-toolbar.panelColumnPx`、`usage-toolbar.recentRequestWindow`；配置改动在插件重新加载后生效。
 
 ### 🔒 重置开关
 
@@ -288,7 +292,7 @@ claude plugin install usage-toolbar --marketplace <owner>/<repo>
 
 ### 🔄 更新与卸载
 
-- 更新：替换源码后重新安装，或让热重载重新加载；已安装的副本需要重新 Add plugin 或 `claude plugin update usage-toolbar`。
+- 更新：替换源码后重新安装，或让热重载重新加载；已安装的副本需要重新 Add plugin 或 `claude plugin update usage-toolbar`（以当前 CLI 支持为准）。
 - 卸载：在 Plugins 列表中移除 `usage-toolbar`；或终端执行 `claude plugin uninstall usage-toolbar`（以当前 CLI 支持为准）。同时删除 dev-mods 中的调试副本（如存在）。
 
 ## 🗂️ 文件结构
@@ -299,8 +303,9 @@ claude plugin install usage-toolbar --marketplace <owner>/<repo>
 │   ├── plugin.json        # mod 清单
 │   └── marketplace.json   # 本地 marketplace 清单
 ├── hooks/
-│   ├── hooks.json         # 模块声明
-│   └── register.tsx       # 采集、增强、绘制、命令
+│   ├── hooks.json         # 模块声明与 UserPromptSubmit 设置钩子
+│   ├── register.tsx       # 采集、增强、绘制、命令
+│   └── title-command.js   # 设置钩子：提交时把标题写入会话
 ├── scripts/
 │   └── usage_store.py     # SQLite 历史存储（Python 标准库）
 ├── types/
@@ -327,7 +332,7 @@ claude plugin install usage-toolbar --marketplace <owner>/<repo>
 claude plugin validate <本目录>
 
 # 类型检查（先让 mod 加载一次，生成 .claude-plugin/types/tsconfig.json）
-tsc -p <本目录>
+tsc -p .claude-plugin/types
 
 # 确认 Python 与 sqlite3 可用
 python -c "import sqlite3; print(sqlite3.sqlite_version)"
@@ -335,7 +340,7 @@ python -c "import sqlite3; print(sqlite3.sqlite_version)"
 
 - 保存文件后，热重载在本次回合结束或新会话时生效。
 - 调试日志：用 `claude --debug` 启动，或查看会话 transcript 中 `usage-toolbar:` 开头的行。
-- 当前未提供 `*.test.ts`；如需回归测试，可使用 `claude plugin test <本目录>`。
+- 本仓库未包含自动化测试；改动后请用 `claude plugin validate` 与手工回归（状态行、面板五个视图、发送前增强、会话标题）验证。
 
 ## ⚠️ 已知限制
 
@@ -353,11 +358,23 @@ python -c "import sqlite3; print(sqlite3.sqlite_version)"
 - 历史费用与上下文是会话结束时的快照，不是账单；历史会话的费用可能显示「不可得」。
 - 执行 `/compact` 后，宿主在新窗口产生第一次响应前不提供上下文读数：状态行暂时不显示上下文，面板显示「—」；压缩完成时会立即刷新，不会停留在压缩前的旧值，第一次响应后自动恢复。
 - 回答末尾速率行未实现：`TurnDuration` 只在终端 surface 触发，Desktop 不绘制。
-- 面板按窄侧栏约 30 列优化；更宽时内容会留白，不会溢出。
+- 窄视图按窄侧栏约 30 列优化；宽视图需面板可用列数达到 `wideMinColumns`，或手动切换宽/窄（`panelViewMode` 为「仅窄面板」时固定窄视图）。
 - 桌面端的原生 `Button` 不呈现子 `Text` 的颜色；重置入口改用边框告警块与宿主原生确认对话框表达风险，不再依赖按钮颜色。
 - 工作流子代理与引擎内部循环不在宿主的 `$.agent.list()` 中；代理页对它们显示按 `agentId` 聚合的输入/输出、缓存率、请求、轮数、速度与最近一次响应的模型，不显示名称与费用。
-- 会话标题只能在下一次提交消息时写入：首轮标题在首次提交时同步生成（最多等待 4 秒），后台刷新结果会滞后一轮生效。用户手动重命名标题后，宿主会把标题来源标为用户并拒绝引擎标题，插件不会强行覆盖。
+- 会话标题只能在下一次提交消息时写入：首轮标题在首次提交时同步提炼（一次模型调用，耗时取决于模型响应），后台刷新结果会滞后一轮生效。用户手动重命名标题后，宿主会把标题来源标为用户并拒绝引擎标题，插件不会强行覆盖。
 - 会话标题依赖宿主对引擎上报标题的采纳；若侧栏标题未更新，请检查宿主的会话标题更新设置，并确认当前会话标题没有被手动重命名。
+
+## 免责声明
+
+> [!CAUTION]
+> 请在使用前完整阅读本节。继续安装或使用本插件，即视为你已阅读、理解并同意以下条款。
+
+- 本项目是个人开源的第三方插件，不是 Anthropic 官方产品，与 Anthropic 没有隶属、代理或背书关系。文中提及的 Claude 及相关名称、商标归其各自所有者。
+- 本软件按 MIT 许可「现状」（AS IS）提供，不附任何明示或默示担保，包括但不限于适销性、特定用途适用性与不侵权担保。
+- **仅限合法合规使用。** 使用者应自行确保使用行为符合所在地法律法规、Anthropic 服务条款与使用政策以及所在组织的规定；不得将本插件用于规避用量计量、绕过服务限制、未授权访问或其他违规用途。
+- **使用风险自负。** 本插件会读取本地会话用量与消息片段，在本地写入 SQLite（`~/.claude/usage-toolbar/usage.db`）与标题缓存（`.usage-title-cache/`），并在启用提示词增强或自动标题时调用模型（产生额外 token 费用）。因使用或无法使用本插件导致的任何直接或间接损失、数据丢失、费用增加、账号或合规风险，作者不承担任何责任。
+- 提示词增强与自动标题会把相关内容发送给模型服务处理；请勿在其中输入密码、密钥或其他敏感信息，是否启用由使用者自行评估和决定。
+- 如不同意上述条款，请停止安装或使用，并卸载本插件。
 
 ## 📄 许可
 
